@@ -6,6 +6,9 @@
 #include "cpplinq/core/streaming.h"
 #include "cpplinq/core/chunked_buffer.h"
 #include "cpplinq/core/prepared_query.h"
+#include "cpplinq/async/task.h"
+#include "cpplinq/async/executor.h"
+#include "cpplinq/async/async_stream.h"
 #if __has_include("cpplinq/core/sql_generator.h")
 #include "cpplinq/core/sql_generator.h"
 #endif
@@ -169,6 +172,30 @@ public:
     size_t count() {
         auto list = to_list();
         return list.size();
+    }
+
+    Task<ChunkedList<ResultType, 64>> to_list_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec);
+        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
+            throw OperationCancelled("Query cancelled by stop_token");
+        }
+        co_return to_list();
+    }
+
+    Task<std::optional<ResultType>> first_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec);
+        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
+            throw OperationCancelled("Query cancelled by stop_token");
+        }
+        co_return first();
+    }
+
+    Task<size_t> count_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec);
+        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
+            throw OperationCancelled("Query cancelled by stop_token");
+        }
+        co_return count();
     }
 
     template <typename OtherEntity, typename... OtherCols>
@@ -404,6 +431,30 @@ public:
         return list.size();
     }
 
+    Task<ChunkedList<ResultType, 64>> to_list_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec);
+        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
+            throw OperationCancelled("Query cancelled by stop_token");
+        }
+        co_return to_list();
+    }
+
+    Task<std::optional<ResultType>> first_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec);
+        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
+            throw OperationCancelled("Query cancelled by stop_token");
+        }
+        co_return first();
+    }
+
+    Task<size_t> count_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec);
+        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
+            throw OperationCancelled("Query cancelled by stop_token");
+        }
+        co_return count();
+    }
+
 private:
     IConnection& conn_;
     std::string primary_table_;
@@ -564,6 +615,30 @@ public:
     size_t count() {
         auto list = to_list();
         return list.size();
+    }
+
+    Task<ChunkedList<Entity, 64>> to_list_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec);
+        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
+            throw OperationCancelled("Query cancelled by stop_token");
+        }
+        co_return to_list();
+    }
+
+    Task<std::optional<Entity>> first_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec);
+        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
+            throw OperationCancelled("Query cancelled by stop_token");
+        }
+        co_return first();
+    }
+
+    Task<size_t> count_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec);
+        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
+            throw OperationCancelled("Query cancelled by stop_token");
+        }
+        co_return count();
     }
 
 private:
@@ -1023,6 +1098,139 @@ public:
             reader = stmt->execute_query();
         }
         return reader && reader->next();
+    }
+
+    // Terminal async: to_list_async
+    Task<ChunkedList<Entity, 64>> to_list_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec);
+        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
+            throw OperationCancelled("Query cancelled by stop_token");
+        }
+        co_return to_list();
+    }
+
+    // Terminal async: stream_async
+    auto stream_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        SqlGenerator gen(conn_.dialect());
+        auto col_names = get_column_names();
+        GeneratedSql result;
+        if (!ctes_.empty()) {
+            result = gen.generate_cte_select(ctes_, table_name_, col_names, where_clause_,
+                                             order_clauses_, limit_, offset_, is_distinct_);
+        } else {
+            result = gen.generate_select(table_name_, col_names, where_clause_,
+                                         order_clauses_, limit_, offset_, is_distinct_,
+                                         group_by_clauses_, having_clause_);
+        }
+        std::unique_ptr<IPreparedStatement> stmt;
+        std::unique_ptr<IDataReader> reader;
+        if (result.params.empty() && !options.query_timeout_seconds.has_value() && !options.stop_token.has_value()) {
+            reader = conn_.execute_query_direct(result.sql);
+        } else {
+            stmt = conn_.prepare(result.sql);
+            if (options.query_timeout_seconds.has_value()) {
+                stmt->set_timeout(*options.query_timeout_seconds);
+            }
+            if (options.stop_token.has_value()) {
+                stmt->set_stop_token(*options.stop_token);
+            }
+            bind_params(*stmt, result.params);
+            reader = stmt->execute_query();
+        }
+        RowMapper<Entity, ColumnDefs...> mapper(columns_);
+        return AsyncEntityStream<Entity, RowMapper<Entity, ColumnDefs...>>(
+            std::move(stmt), std::move(reader), std::move(mapper), std::move(options), std::move(exec)
+        );
+    }
+
+    // Terminal async: first_async
+    Task<std::optional<Entity>> first_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec);
+        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
+            throw OperationCancelled("Query cancelled by stop_token");
+        }
+        co_return first();
+    }
+
+    // Terminal async: count_async
+    Task<size_t> count_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec);
+        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
+            throw OperationCancelled("Query cancelled by stop_token");
+        }
+        co_return count();
+    }
+
+    // Terminal async: count_distinct_async
+    Task<size_t> count_distinct_async(const expr::Expr& column, ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec);
+        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
+            throw OperationCancelled("Query cancelled by stop_token");
+        }
+        co_return count_distinct(column);
+    }
+
+    // Terminal async: avg_async
+    Task<std::optional<double>> avg_async(const expr::Expr& column, ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec);
+        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
+            throw OperationCancelled("Query cancelled by stop_token");
+        }
+        co_return avg(column);
+    }
+
+    // Terminal async: sum_async
+    Task<std::optional<double>> sum_async(const expr::Expr& column, ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec);
+        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
+            throw OperationCancelled("Query cancelled by stop_token");
+        }
+        co_return sum(column);
+    }
+
+    // Terminal async: min_val_async
+    Task<std::optional<double>> min_val_async(const expr::Expr& column, ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec);
+        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
+            throw OperationCancelled("Query cancelled by stop_token");
+        }
+        co_return min_val(column);
+    }
+
+    // Terminal async: max_val_async
+    Task<std::optional<double>> max_val_async(const expr::Expr& column, ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec);
+        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
+            throw OperationCancelled("Query cancelled by stop_token");
+        }
+        co_return max_val(column);
+    }
+
+    // Terminal async: update_async
+    Task<size_t> update_async(std::vector<expr::AssignExpr> assignments, ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec);
+        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
+            throw OperationCancelled("Query cancelled by stop_token");
+        }
+        co_return update(std::move(assignments));
+    }
+
+    // Terminal async: remove_async
+    Task<size_t> remove_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec);
+        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
+            throw OperationCancelled("Query cancelled by stop_token");
+        }
+        co_return remove();
+    }
+
+    // Terminal async: exists_async
+    Task<bool> exists_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec);
+        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
+            throw OperationCancelled("Query cancelled by stop_token");
+        }
+        co_return exists();
     }
 
 private:

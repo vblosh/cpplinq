@@ -39,6 +39,7 @@ public:
 private:
     std::shared_ptr<sqlite3_stmt> stmt_;
     sqlite3* db_;
+    bool done_ = false;
 };
 
 class SqlitePreparedStatement : public IPreparedStatement {

@@ -1,5 +1,6 @@
 #include "cpplinq/driver/connection.h"
 #include "cpplinq/core/streaming.h"
+#include "cpplinq/async/async_stream.h"
 
 namespace cpplinq {
 
@@ -30,6 +31,26 @@ RowStream IConnection::stream(
     }
     auto reader = stmt->execute_query();
     return RowStream(std::move(stmt), std::move(reader), std::move(options));
+}
+
+AsyncRowStream IConnection::stream_async(
+    std::string_view sql,
+    const std::vector<BoundValue>& params,
+    ExecutionOptions options,
+    std::shared_ptr<IAsyncExecutor> executor
+) {
+    auto stmt = prepare(sql);
+    if (options.query_timeout_seconds.has_value()) {
+        stmt->set_timeout(*options.query_timeout_seconds);
+    }
+    if (options.stop_token.has_value()) {
+        stmt->set_stop_token(*options.stop_token);
+    }
+    for (size_t i = 0; i < params.size(); ++i) {
+        stmt->bind(static_cast<int>(i), params[i]);
+    }
+    auto reader = stmt->execute_query();
+    return AsyncRowStream(std::move(stmt), std::move(reader), std::move(options), std::move(executor));
 }
 
 size_t IConnection::insert_many_batch(

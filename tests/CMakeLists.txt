@@ -10,7 +10,7 @@ if(NOT TARGET GTest::gtest)
     FetchContent_MakeAvailable(googletest)
 endif()
 
-set(TEST_TARGETS test_expression test_query_builder test_row_mapper test_chunked_buffer test_data_types)
+set(TEST_TARGETS test_expression test_query_builder test_row_mapper test_chunked_buffer test_data_types test_async_operations)
 if(CPPLINQ_ENABLE_MSSQL OR CPPLINQ_ENABLE_MYSQL OR CPPLINQ_ENABLE_INFORMIX OR CPPLINQ_ENABLE_ORACLE)
     list(APPEND TEST_TARGETS test_odbc_utils)
 endif()

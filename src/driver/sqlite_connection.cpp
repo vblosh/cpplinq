@@ -19,12 +19,13 @@ SqliteDataReader::~SqliteDataReader() {
 }
 
 bool SqliteDataReader::next() {
-    if (!stmt_) return false;
+    if (!stmt_ || done_) return false;
     int rc = sqlite3_step(stmt_.get());
     if (rc == SQLITE_ROW) {
         return true;
     }
     if (rc == SQLITE_DONE) {
+        done_ = true;
         return false;
     }
     std::string err = db_ ? sqlite3_errmsg(db_) : sqlite3_errstr(rc);
