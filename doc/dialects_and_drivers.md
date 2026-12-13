@@ -1,8 +1,8 @@
 # Database Dialects, Drivers & CI Configuration
 
-`cpplinq` provides uniform cross-database abstractions across SQLite, PostgreSQL, MySQL / MariaDB, Microsoft SQL Server, Oracle Database, and IBM Informix.
+`cpplinq` provides cross-database abstractions across SQLite, PostgreSQL, MySQL / MariaDB, Microsoft SQL Server, Oracle Database, and IBM Informix.
 
-The `CPPLINQ_ENABLE_*` CMake options select the drivers to build. Each defaults to `ON`. PostgreSQL links against libpq, MySQL links against libmariadb or libmysqlclient, and SQL Server, Oracle, and Informix use ODBC.
+Backends are selected at build time with the `CPPLINQ_ENABLE_*` CMake options, which all default to `ON`. PostgreSQL links against libpq, MySQL / MariaDB links against libmariadb or libmysqlclient, and MSSQL, Oracle, and Informix use ODBC. Turning a backend off removes its driver and connection-factory specialization from the library; `cpplinq::connect<Backend>` only links when that backend is enabled.
 
 ---
 
@@ -11,7 +11,8 @@ The `CPPLINQ_ENABLE_*` CMake options select the drivers to build. Each defaults 
 ### 1.1 SQLite
 - **Backend Tag**: `cpplinq::sqlite`
 - **Connection String**: File path (e.g. `"app.db"`) or in-memory (`":memory:"`).
-- **Features**: SQLite requests WAL mode for file-backed databases and supports automatic schema generation with `AUTOINCREMENT`. Shared access to one connection depends on SQLite's threading configuration.
+- **Features**: WAL mode is requested on open, and automatic schema generation (`AUTOINCREMENT`). WAL has no effect on `:memory:`.
+- **Concurrency**: `SqliteConnection` does not add a mutex and does not request `SQLITE_OPEN_FULLMUTEX`. Thread safety of one connection therefore depends on how SQLite was compiled; serialize access yourself or use `ConnectionPool`, which serializes pool operations.
 
 ```cpp
 auto db = cpplinq::connect<cpplinq::sqlite>("test.db");
@@ -19,8 +20,8 @@ auto db = cpplinq::connect<cpplinq::sqlite>("test.db");
 
 ### 1.2 PostgreSQL
 - **Backend Tag**: `cpplinq::postgres`
-- **Connection String**: A libpq URI or a string such as `host=localhost dbname=cppdb user=cppdb`. The driver also parses semicolon-separated ODBC-style keys such as `Server`, `Database`, `Uid`, and `Pwd`. A bare DSN triggers the libpq environment or localhost fallback.
-- **Features**: The prepared-statement driver translates `?` placeholders to `$1`, `$2`, and so on. The dialect supports `RETURNING id`, `INTERVAL` date arithmetic, and `EXTRACT`.
+- **Connection String**: Native libpq connection string: a `postgresql://` / `postgres://` URI or `key=value` parameters such as `host`, `port`, `dbname`, `user`, `password`, and `sslmode`. An ODBC-style `key=value;` string is also parsed for `Server`, `Port`, `Database`, `Uid`, `Pwd`, and `SSLMode`; unknown keys such as `Driver` are ignored. A bare DSN (for example `"PostgreSQL35W"`) is not resolved: the driver falls back to `CPPLINQ_POSTGRES_LIBPQ`, then to localhost defaults. The `(ODBC)` text in the `CPPLINQ_ENABLE_POSTGRES` CMake option label is stale.
+- **Features**: The SQL builder emits `?` placeholders; the native prepared-statement driver rewrites them to `$1`, `$2`, and so on. Direct `execute()` and `execute_query_direct()` calls send their SQL unchanged. Also supports `RETURNING id`, `INTERVAL` date arithmetic, and `EXTRACT` functions.
 
 ```cpp
 auto db = cpplinq::connect<cpplinq::postgres>(
@@ -29,17 +30,18 @@ auto db = cpplinq::connect<cpplinq::postgres>(
 
 ### 1.3 MySQL / MariaDB
 - **Backend Tag**: `cpplinq::mysql` (or alias `cpplinq::mariadb`)
-- **Connection String**: A `mysql://` or `mariadb://` URI, or semicolon-separated keys such as `host`, `port`, `database`, `user`, and `password`. A bare DSN triggers the native client environment or localhost fallback.
+- **Connection String**: Native libmariadb / libmysqlclient connection string: `key=value;` parameters such as `host`, `port`, `database`, `user`, and `password`, or a `mysql://` / `mariadb://` URI. A bare DSN (for example `"MySQLDSN"`) is ignored; the driver falls back to `CPPLINQ_MYSQL_CLIENT`, then to `127.0.0.1:3306`, user `cppdb`. `Driver=` is ignored. `CPPLINQ_MYSQL_ODBC` is read only as a fallback environment value and is parsed with the same native syntax.
 - **Features**: Backtick identifier quoting (`` `table`.`column` ``), `ON DUPLICATE KEY UPDATE` upsert syntax, `LAST_INSERT_ID()` auto-increment retrieval, `DATE_ADD` with `INTERVAL`.
 
 ```cpp
-auto db = cpplinq::connect<cpplinq::mysql>("mysql://cppdb:secret@localhost:3306/cppdb");
+auto db = cpplinq::connect<cpplinq::mysql>(
+    "mysql://cppdb:secret@localhost:3306/cppdb");
 ```
 
 ### 1.4 Microsoft SQL Server
 - **Backend Tag**: `cpplinq::mssql` (or alias `cpplinq::sqlserver`)
 - **Connection String**: ODBC connection string or DSN (e.g. `"MSSQLLocalDB"` or `"Driver={ODBC Driver 18 for SQL Server};Server=localhost;Database=testdb;Trusted_Connection=yes;"`).
-- **Features**: Bracket identifier quoting (`[table].[column]`), `OUTPUT INSERTED.id` primary key retrieval, `OFFSET...FETCH NEXT` pagination, `MERGE INTO` UPSERT syntax.
+- **Features**: Bracket identifier quoting (`[table].[column]`), `OUTPUT INSERTED.id` primary key retrieval, `OFFSET...FETCH NEXT` pagination, `MERGE INTO` UPSERT syntax. `limit(0)` is rejected with `std::invalid_argument` because SQL Server requires a positive `FETCH NEXT` row count.
 
 ```cpp
 auto db = cpplinq::connect<cpplinq::mssql>("MSSQLLocalDB");
@@ -49,6 +51,7 @@ auto db = cpplinq::connect<cpplinq::mssql>("MSSQLLocalDB");
 - **Backend Tag**: `cpplinq::oracle`
 - **Connection String**: ODBC connection string or DSN (e.g. `"OracleDSN"` or `"Driver={Oracle in OraDB23Home1};Dbq=127.0.0.1:1521/FREEPDB1;Uid=cppdb;Pwd=cppdb_password;"`).
 - **Features**: Double-quote identifier quoting (`"table"."column"`), `NUMBER GENERATED BY DEFAULT ON NULL AS IDENTITY PRIMARY KEY` column definition, ANSI `OFFSET...FETCH NEXT...ROWS ONLY` pagination, `MERGE INTO ... USING (SELECT ... FROM DUAL)` upsert syntax, `NUMTODSINTERVAL` date arithmetic, `EXTRACT` date functions.
+- **Date-helper limitation**: `EXTRACT` and day addition wrap the expression in `TO_TIMESTAMP(SUBSTR(expr, 1, 19), 'YYYY-MM-DD HH24:MI:SS')`, so they assume the value is timestamp text in that format.
 
 ```cpp
 auto db = cpplinq::connect<cpplinq::oracle>("OracleDSN");
@@ -67,23 +70,26 @@ auto db = cpplinq::connect<cpplinq::informix>("InformixDSN");
 
 ## 2. Environment Variables for Integration Tests
 
-When invoked directly, each integration test executable reads the first nonempty value in its row. The shared fixture skips tests if configuration is missing, the connection fails, or test table setup fails.
+The integration test suites do not discover databases automatically. Each suite reads the variables below, and skips with `[SKIPPED] <reason>` when none are set ([integration_test_suite.h:130](/home/slava/projects/cpplinq/tests/integration_test_suite.h:130)). The helper scripts set defaults and, on Linux, `scripts/setup_odbc_dsn.sh` creates the DSNs referenced by those defaults. Some scripts also choose from local fallback names, but that discovery happens in the scripts, not in the tests.
 
-| Target database | Variables read by the test executable, in order |
-|---|---|
-| SQLite | Uses `:memory:` |
-| PostgreSQL | `CPPLINQ_POSTGRES_LIBPQ`, `CPPLINQ_POSTGRES_ODBC` |
-| MySQL / MariaDB | `CPPLINQ_MYSQL_CLIENT`, `CPPLINQ_MYSQL_ODBC` |
-| Microsoft SQL Server | `CPPLINQ_MSSQL_ODBC` |
-| Oracle Database | `CPPLINQ_ORACLE_ODBC`, `CPPDB_ORACLE_ODBC` |
-| IBM Informix | `CPPLINQ_INFORMIX_ODBC`, `CPPDB_INFORMIX_ODBC` |
+| Environment Variable | Target Database | Test behavior | Example Values |
+|---|---|---|---|
+| `CPPLINQ_POSTGRES_LIBPQ` (preferred), `CPPLINQ_POSTGRES_ODBC` | PostgreSQL | Uses libpq value first; uses ODBC value only if libpq is unset. Skips if both are unset. | `"host=localhost port=5432 dbname=cppdb user=cppdb password=secret"` |
+| `CPPLINQ_MYSQL_CLIENT` (preferred), `CPPLINQ_MYSQL_ODBC` | MySQL / MariaDB | Uses the client value first; both are parsed as native connection strings. Skips if both are unset. | `"mysql://cppdb:secret@localhost:3306/cppdb"` |
+| `CPPLINQ_MSSQL_ODBC` | Microsoft SQL Server | Required; skips when unset. | `"Driver={ODBC Driver 18 for SQL Server};Server=(localdb)\MSSQLLocalDB;Database=master;Trusted_Connection=yes;"` |
+| `CPPLINQ_ORACLE_ODBC`, `CPPDB_ORACLE_ODBC` | Oracle Database | `CPPLINQ_ORACLE_ODBC` is preferred; `CPPDB_ORACLE_ODBC` is the alias. | `"OracleDSN"` or a full ODBC connection string |
+| `CPPLINQ_INFORMIX_ODBC`, `CPPDB_INFORMIX_ODBC` | IBM Informix | `CPPLINQ_INFORMIX_ODBC` is preferred; `CPPDB_INFORMIX_ODBC` is the alias. | `"InformixDSN"` or a full ODBC connection string |
+| none | SQLite | The integration suite always uses `:memory:` and ignores `CPPLINQ_SQLITE_ODBC` / `CPPDB_SQLITE_ODBC`, including the value set in CI. | n/a |
 
-Both integration runners accept `CPPDB_<BACKEND>_ODBC` as a fallback for `CPPLINQ_<BACKEND>_ODBC` before using their defaults. An explicit connection argument takes precedence over environment variables. Without an explicit argument, PostgreSQL and MySQL prefer the native variables listed above. Here, `<BACKEND>` is the uppercase variable suffix such as `POSTGRES`, `MYSQL`, or `INFORMIX`.
+The `CPPDB_*` aliases are read only by the Oracle and Informix integration suites. PostgreSQL, MySQL, and MSSQL do not read `CPPDB_*` aliases.
 
 ---
 
 ## 3. GitHub Actions CI Configuration
 
-The Linux jobs run Clang Release and GCC Debug with sanitizers. They run the SQLite, PostgreSQL, MySQL, and SQL Server integration suites through the Bash runner. Service containers provide PostgreSQL, MySQL, and SQL Server.
+The workflow has two jobs:
 
-The Windows job runs MSVC Release and uses the PowerShell runner for SQLite and SQL Server LocalDB. Both jobs use CTest for unit and query-builder suites. Supply your own Oracle or Informix database when running those integration suites locally.
+- **Linux matrix**: a Clang Release build and a GCC Debug build with AddressSanitizer, UndefinedBehaviorSanitizer, and LeakSanitizer. Both use PostgreSQL 16, MySQL 8.0, and SQL Server 2022 service containers. The configure command passes SQLite, PostgreSQL, MSSQL, and MySQL; Oracle and Informix remain enabled by their `ON` defaults.
+- **Windows**: an MSVC Release build that starts SQL Server LocalDB and runs without sanitizers or database containers. The configure command passes SQLite, MSSQL, and MySQL; PostgreSQL, Oracle, and Informix remain enabled by their `ON` defaults.
+
+Neither job provides Oracle or Informix database services, so those integration suites skip unless connection variables point to externally provisioned databases. The Linux job installs the ODBC drivers and client libraries used by its three live-database backends, including `msodbcsql18`, `libpq-dev`, and `libmariadb-dev`.

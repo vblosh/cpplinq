@@ -113,3 +113,198 @@ TEST(OracleQueryBuilderTest, WindowAndCteGeneration) {
     EXPECT_EQ(std::get<int64_t>(cte_res.params[0]), 18);
 }
 
+TEST(OracleQueryBuilderTest, QuoteIdAndPolymorphicDestructor) {
+    std::unique_ptr<ISqlDialect> dialect = std::make_unique<OracleDialect>();
+    EXPECT_EQ(dialect->quote_id("col\"name"), "\"col\"\"name\"");
+}
+
+TEST(OracleQueryBuilderTest, UpsertWithoutUpdateColumns) {
+    OracleDialect dialect;
+    SqlGenerator gen(dialect);
+
+    std::vector<std::string> insert_cols = {"id", "name"};
+    std::vector<BoundValue> values = {int64_t(1), std::string("Alice")};
+    std::vector<std::string> conflict_cols = {"id"};
+    std::vector<std::string> update_cols = {};
+
+    auto result = gen.generate_upsert("users", insert_cols, values, conflict_cols, update_cols);
+    EXPECT_EQ(result.sql, "MERGE INTO \"users\" target USING (SELECT ? AS \"id\", ? AS \"name\" FROM DUAL) source ON (target.\"id\" = source.\"id\") WHEN NOT MATCHED THEN INSERT (\"id\", \"name\") VALUES (source.\"id\", source.\"name\")");
+    EXPECT_EQ(result.params.size(), 2);
+}
+
+TEST(OracleQueryBuilderTest, UpsertFiltersConflictColumnsFromUpdateSet) {
+    OracleDialect dialect;
+    SqlGenerator gen(dialect);
+
+    std::vector<std::string> insert_cols = {"id", "name", "email"};
+    std::vector<BoundValue> values = {int64_t(1), std::string("Alice"), std::string("alice@test.com")};
+    std::vector<std::string> conflict_cols = {"id"};
+    std::vector<std::string> update_cols = {"id", "name", "email"};
+
+    // "id" is present in conflict_cols, so it must be filtered out from UPDATE SET to prevent ORA-38104
+    auto result = gen.generate_upsert("users", insert_cols, values, conflict_cols, update_cols);
+    EXPECT_EQ(result.sql,
+        "MERGE INTO \"users\" target USING (SELECT ? AS \"id\", ? AS \"name\", ? AS \"email\" FROM DUAL) source "
+        "ON (target.\"id\" = source.\"id\") "
+        "WHEN MATCHED THEN UPDATE SET target.\"name\" = source.\"name\", target.\"email\" = source.\"email\" "
+        "WHEN NOT MATCHED THEN INSERT (\"id\", \"name\", \"email\") VALUES (source.\"id\", source.\"name\", source.\"email\")");
+    EXPECT_EQ(result.params.size(), 3);
+
+    // Also verify directly via dialect overloads (both 4-argument and 5-argument)
+    auto dialect_sql_4 = dialect.generate_upsert("users", insert_cols, conflict_cols, update_cols);
+    EXPECT_EQ(dialect_sql_4, result.sql);
+
+    auto dialect_sql_5 = dialect.generate_upsert("users", insert_cols, values, conflict_cols, update_cols);
+    EXPECT_EQ(dialect_sql_5, result.sql);
+
+    // If update_columns only contains conflict columns, WHEN MATCHED THEN UPDATE SET is omitted entirely
+    std::vector<std::string> only_conflict_update = {"id"};
+    auto result_only_conflict = gen.generate_upsert("users", insert_cols, values, conflict_cols, only_conflict_update);
+    EXPECT_EQ(result_only_conflict.sql,
+        "MERGE INTO \"users\" target USING (SELECT ? AS \"id\", ? AS \"name\", ? AS \"email\" FROM DUAL) source "
+        "ON (target.\"id\" = source.\"id\") "
+        "WHEN NOT MATCHED THEN INSERT (\"id\", \"name\", \"email\") VALUES (source.\"id\", source.\"name\", source.\"email\")");
+
+    // Multiple conflict columns filtered out
+    std::vector<std::string> comp_insert = {"id", "tenant_id", "name"};
+    std::vector<std::string> comp_conflict = {"id", "tenant_id"};
+    std::vector<std::string> comp_update = {"id", "tenant_id", "name"};
+    auto comp_result = dialect.generate_upsert("users", comp_insert, comp_conflict, comp_update);
+    EXPECT_EQ(comp_result,
+        "MERGE INTO \"users\" target USING (SELECT ? AS \"id\", ? AS \"tenant_id\", ? AS \"name\" FROM DUAL) source "
+        "ON (target.\"id\" = source.\"id\" AND target.\"tenant_id\" = source.\"tenant_id\") "
+        "WHEN MATCHED THEN UPDATE SET target.\"name\" = source.\"name\" "
+        "WHEN NOT MATCHED THEN INSERT (\"id\", \"tenant_id\", \"name\") VALUES (source.\"id\", source.\"tenant_id\", source.\"name\")");
+}
+
+TEST(OracleQueryBuilderTest, UpsertEmptyInsertOrConflictColumnsReturnsEmpty) {
+    OracleDialect dialect;
+    SqlGenerator gen(dialect);
+
+    std::vector<BoundValue> values = {int64_t(1), std::string("Alice")};
+
+    // Empty insert_columns returns empty string
+    EXPECT_EQ(dialect.generate_upsert("users", {}, {"id"}, {"name"}), "");
+    EXPECT_EQ(dialect.generate_upsert("users", {}, values, {"id"}, {"name"}), "");
+    EXPECT_EQ(gen.generate_upsert("users", {}, values, {"id"}, {"name"}).sql, "");
+
+    // Empty conflict_columns returns empty string
+    EXPECT_EQ(dialect.generate_upsert("users", {"id", "name"}, {}, {"name"}), "");
+    EXPECT_EQ(dialect.generate_upsert("users", {"id", "name"}, values, {}, {"name"}), "");
+    EXPECT_EQ(gen.generate_upsert("users", {"id", "name"}, values, {}, {"name"}).sql, "");
+
+    // Both insert_columns and conflict_columns empty
+    EXPECT_EQ(dialect.generate_upsert("users", {}, {}, {}), "");
+    EXPECT_EQ(dialect.generate_upsert("users", {}, values, {}, {}), "");
+    EXPECT_EQ(gen.generate_upsert("users", {}, values, {}, {}).sql, "");
+}
+
+TEST(OracleQueryBuilderTest, ToTimestampHelperAssumesTimestampText) {
+    OracleDialect dialect;
+
+    const std::string column = "\"events\".\"created_at\"";
+    EXPECT_EQ(dialect.extract_part_func("YEAR", column),
+        "EXTRACT(YEAR FROM TO_TIMESTAMP(SUBSTR(\"events\".\"created_at\", 1, 19), 'YYYY-MM-DD HH24:MI:SS'))");
+    EXPECT_EQ(dialect.date_add_days_func(column, "?"),
+        "(TO_TIMESTAMP(SUBSTR(\"events\".\"created_at\", 1, 19), 'YYYY-MM-DD HH24:MI:SS') + NUMTODSINTERVAL(?, 'DAY'))");
+
+    // The helper wraps any expression, including a native TIMESTAMP value, in a
+    // text conversion that reads only the first 19 characters. Fractional seconds
+    // and any trailing timezone text are therefore discarded before parsing.
+    const std::string timestamp_literal = "TIMESTAMP '2024-01-02 03:04:05.123456'";
+    EXPECT_EQ(dialect.extract_part_func("DAY", timestamp_literal),
+        "EXTRACT(DAY FROM TO_TIMESTAMP(SUBSTR(TIMESTAMP '2024-01-02 03:04:05.123456', 1, 19), 'YYYY-MM-DD HH24:MI:SS'))");
+    EXPECT_EQ(dialect.date_add_days_func(timestamp_literal, "?"),
+        "(TO_TIMESTAMP(SUBSTR(TIMESTAMP '2024-01-02 03:04:05.123456', 1, 19), 'YYYY-MM-DD HH24:MI:SS') + NUMTODSINTERVAL(?, 'DAY'))");
+}
+
+TEST(OracleQueryBuilderTest, DocumentedSqlGaps) {
+    OracleDialect dialect;
+    SqlGenerator gen(dialect);
+
+    // RETURNING and OUTPUT are not available for Oracle.
+    EXPECT_EQ(dialect.returning_clause("id"), "");
+    EXPECT_EQ(dialect.output_clause("id"), "");
+
+    auto insert = gen.generate_insert("users", {"name"}, {std::string("Alice")}, std::string_view("id"));
+    EXPECT_EQ(insert.sql, "INSERT INTO \"users\" (\"name\") VALUES (?)");
+    ASSERT_EQ(insert.params.size(), 1u);
+    EXPECT_EQ(std::get<std::string>(insert.params[0]), "Alice");
+
+    // Oracle retrieves the generated key with MAX(pk) rather than the identity
+    // of the row just inserted.
+    EXPECT_EQ(dialect.last_insert_id_query("users", "id"),
+        "SELECT NVL(MAX(\"id\"), 0) FROM \"users\"");
+    EXPECT_EQ(dialect.last_insert_id_query(), "SELECT 0 FROM DUAL");
+
+    // Oracle requires MINUS instead of EXCEPT, but the generator has no
+    // dialect hook for set operations and always emits EXCEPT.
+    std::vector<SetOpClause> operations = {
+        {SetOpType::Except, "archived_users", {"id"}, std::nullopt, false}
+    };
+    auto result = gen.generate_set_operation("users", {"id"}, std::nullopt, false, operations);
+    EXPECT_EQ(result.sql, "SELECT \"id\" FROM \"users\" EXCEPT SELECT \"id\" FROM \"archived_users\"");
+}
+
+#ifdef CPPLINQ_HAS_ORACLE
+#include "driver/oracle_connection.h"
+
+TEST(OracleConnectionTest, FactoryAndMetadataWithoutOpening) {
+    auto conn = make_connection<oracle>("OracleDSN");
+    ASSERT_NE(conn, nullptr);
+    EXPECT_FALSE(conn->is_open());
+    EXPECT_NE(dynamic_cast<OracleConnection*>(conn.get()), nullptr);
+
+    // info() falls back to static defaults until the ODBC handle is opened.
+    const DriverInfo info = conn->info();
+    EXPECT_EQ(info.driver_name, "Oracle ODBC Driver");
+    EXPECT_EQ(info.dbms_name, "Oracle");
+    EXPECT_TRUE(info.driver_version.empty());
+    EXPECT_TRUE(info.dbms_version.empty());
+    EXPECT_TRUE(info.odbc_version.empty());
+
+    const DriverCapabilities caps = conn->capabilities();
+    EXPECT_TRUE(caps.cancel);
+    EXPECT_TRUE(caps.streaming);
+    EXPECT_TRUE(caps.query_timeout);
+    EXPECT_TRUE(caps.transactions);
+    // Reported for the built-in drivers, but no savepoint API consumes the flag.
+    EXPECT_TRUE(caps.savepoints);
+    EXPECT_FALSE(caps.returning_clause);
+    EXPECT_FALSE(caps.output_clause);
+    EXPECT_TRUE(caps.upsert);
+    EXPECT_FALSE(caps.array_batch_insert);
+    EXPECT_EQ(caps.default_batch_chunk_size, 1000u);
+    EXPECT_TRUE(caps.window_functions);
+    EXPECT_TRUE(caps.ctes);
+}
+
+TEST(OracleConnectionTest, DialectExposedWithoutOpening) {
+    auto conn = make_connection<oracle>("Driver={Oracle in OraDB23Home1};Dbq=127.0.0.1:1521/FREEPDB1;Uid=cppdb;Pwd=secret;");
+    ASSERT_NE(conn, nullptr);
+    EXPECT_FALSE(conn->is_open());
+
+    const ISqlDialect& dialect = conn->dialect();
+    EXPECT_NE(dynamic_cast<const OracleDialect*>(&dialect), nullptr);
+    EXPECT_EQ(dialect.quote_id("users"), "\"users\"");
+    EXPECT_EQ(dialect.placeholder(0), "?");
+    EXPECT_EQ(dialect.limit_offset(5, 10), " OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY");
+    EXPECT_EQ(dialect.type_name(SqlType::Boolean), "NUMBER(1)");
+    EXPECT_EQ(dialect.auto_increment_type(), "NUMBER GENERATED BY DEFAULT ON NULL AS IDENTITY PRIMARY KEY");
+    EXPECT_EQ(dialect.current_timestamp_func(), "CURRENT_TIMESTAMP");
+    EXPECT_EQ(dialect.current_date_func(), "CURRENT_DATE");
+}
+
+TEST(OracleConnectionTest, OperationsRequireOpenConnection) {
+    auto conn = make_connection<oracle>("OracleDSN");
+    ASSERT_NE(conn, nullptr);
+    EXPECT_FALSE(conn->is_open());
+
+    EXPECT_THROW(conn->prepare("SELECT 1 FROM DUAL"), DbException);
+    EXPECT_THROW(conn->execute("SELECT 1 FROM DUAL"), DbException);
+    EXPECT_THROW(conn->execute_query_direct("SELECT 1 FROM DUAL"), DbException);
+    EXPECT_FALSE(conn->is_open());
+}
+#endif
+
+

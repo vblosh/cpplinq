@@ -1,6 +1,25 @@
 #include <gtest/gtest.h>
+#include <memory>
 #include "cpplinq/core/sql_generator.h"
 #include "cpplinq/core/expression.h"
+#include "cpplinq/core/table.h"
+#include "cpplinq/core/column.h"
+#include "cpplinq/core/db_context.h"
+#ifdef CPPLINQ_HAS_POSTGRES
+#include "dialect/postgres_dialect.h"
+#endif
+#ifdef CPPLINQ_HAS_MSSQL
+#include "dialect/mssql_dialect.h"
+#endif
+#ifdef CPPLINQ_HAS_MYSQL
+#include "dialect/mysql_dialect.h"
+#endif
+#ifdef CPPLINQ_HAS_SQLITE
+#include "dialect/sqlite_dialect.h"
+#endif
+#if defined(CPPLINQ_HAS_MSSQL) || defined(CPPLINQ_HAS_MYSQL) || defined(CPPLINQ_HAS_POSTGRES) || defined(CPPLINQ_HAS_INFORMIX) || defined(CPPLINQ_HAS_ORACLE)
+#include "driver/odbc_utils.h"
+#endif
 
 using namespace cpplinq;
 using namespace cpplinq::expr;
@@ -433,6 +452,105 @@ public:
         sql += ")";
         return sql;
     }
+};
+
+struct QueryBuilderUser {
+    int64_t id = 0;
+    std::string name;
+};
+
+struct QueryBuilderOrder {
+    int64_t id = 0;
+    int64_t user_id = 0;
+    double amount = 0.0;
+};
+
+struct QueryBuilderAccount {
+    int64_t id = 0;
+    int64_t user_id = 0;
+    std::string currency;
+    double balance = 0.0;
+};
+
+inline auto query_builder_users_table() {
+    return table<QueryBuilderUser>("users",
+        column("id", &QueryBuilderUser::id, primary_key),
+        column("name", &QueryBuilderUser::name));
+}
+
+inline auto query_builder_orders_table() {
+    return table<QueryBuilderOrder>("orders",
+        column("id", &QueryBuilderOrder::id, primary_key),
+        column("user_id", &QueryBuilderOrder::user_id),
+        column("amount", &QueryBuilderOrder::amount));
+}
+
+inline auto query_builder_accounts_table() {
+    return table<QueryBuilderAccount>("accounts",
+        column("id", &QueryBuilderAccount::id, primary_key),
+        column("user_id", &QueryBuilderAccount::user_id),
+        column("currency", &QueryBuilderAccount::currency),
+        column("balance", &QueryBuilderAccount::balance));
+}
+
+class EmptyDataReader final : public IDataReader {
+public:
+    bool next() override { return false; }
+    int column_count() const override { return 0; }
+    bool is_null(int) const override { return true; }
+    int64_t get_int64(int) const override { return 0; }
+    uint64_t get_uint64(int) const override { return 0; }
+    double get_double(int) const override { return 0.0; }
+    std::string get_string(int) const override { return {}; }
+    std::wstring get_wstring(int) const override { return {}; }
+    bool get_bool(int) const override { return false; }
+    std::vector<uint8_t> get_blob(int) const override { return {}; }
+    SqlNumeric get_numeric(int) const override { return {}; }
+    SqlDate get_date(int) const override { return {}; }
+    SqlTime get_time(int) const override { return {}; }
+    SqlTimestamp get_timestamp(int) const override { return {}; }
+    SqlInterval get_interval(int) const override { return {}; }
+    SqlGuid get_guid(int) const override { return {}; }
+};
+
+class CapturingStatement final : public IPreparedStatement {
+public:
+    void bind(int, const BoundValue&) override {}
+    std::unique_ptr<IDataReader> execute_query() override {
+        return std::make_unique<EmptyDataReader>();
+    }
+    size_t execute_non_query() override { return 0; }
+    void reset() override {}
+};
+
+class CapturingConnection final : public IConnection {
+public:
+    void open() override {}
+    void close() override {}
+    bool is_open() const override { return true; }
+
+    std::unique_ptr<IPreparedStatement> prepare(std::string_view sql) override {
+        executed_sql.emplace_back(sql);
+        return std::make_unique<CapturingStatement>();
+    }
+
+    void execute(std::string_view sql) override {
+        executed_sql.emplace_back(sql);
+    }
+
+    void begin_transaction() override {}
+    void commit() override {}
+    void rollback() override {}
+    const ISqlDialect& dialect() const override { return dialect_; }
+    DriverInfo info() const override { return {}; }
+    DriverCapabilities capabilities() const override { return {}; }
+
+    const std::string& last_sql() const { return executed_sql.back(); }
+
+    std::vector<std::string> executed_sql;
+
+private:
+    MockSqliteDialect dialect_;
 };
 
 } // namespace
@@ -947,6 +1065,17 @@ TEST(SqlGeneratorTest, UpsertSqlite) {
     ASSERT_EQ(result.params.size(), 3);
 }
 
+TEST(SqlGeneratorTest, UpsertEmptyUpdateColumnsEmitsDoNothing) {
+    MockSqliteDialect dialect;
+    SqlGenerator gen(dialect);
+
+    std::vector<BoundValue> values = {int64_t{1}, std::string{"Alice"}};
+    auto result = gen.generate_upsert("users", {"id", "name"}, values, {"id", "name"}, {});
+
+    EXPECT_EQ(result.sql, "INSERT INTO \"users\" (\"id\", \"name\") VALUES (?, ?) ON CONFLICT (\"id\", \"name\") DO NOTHING");
+    ASSERT_EQ(result.params.size(), 2);
+}
+
 TEST(SqlGeneratorTest, UpsertMssql) {
     MockMssqlDialect dialect;
     SqlGenerator gen(dialect);
@@ -1007,6 +1136,71 @@ TEST(SqlGeneratorTest, SubqueryGeneration) {
     EXPECT_EQ(in_res.sql, "SELECT \"id\", \"name\" FROM \"users\" WHERE (\"users\".\"id\" IN (SELECT \"user_id\" FROM \"orders\" WHERE (\"orders\".\"amount\" > ?)))");
     ASSERT_EQ(in_res.params.size(), 1);
     EXPECT_DOUBLE_EQ(std::get<double>(in_res.params[0]), 50.0);
+}
+
+TEST(SqlGeneratorTest, ExistsWithNonEmptyProjection) {
+    MockSqliteDialect dialect;
+    SqlGenerator gen(dialect);
+
+    ColumnHandle user_id("users", "id");
+    ColumnHandle order_user_id("orders", "user_id");
+    ColumnHandle amount("orders", "amount");
+
+    SubqueryExpr sub("orders", {"user_id", "amount"},
+                     ((order_user_id == user_id) && (amount > 100.0)).node);
+    auto res = gen.generate_select("users", {"id"}, exists(sub).node);
+
+    EXPECT_EQ(res.sql, "SELECT \"id\" FROM \"users\" WHERE EXISTS (SELECT \"user_id\", \"amount\" FROM \"orders\" WHERE ((\"orders\".\"user_id\" = \"users\".\"id\") AND (\"orders\".\"amount\" > ?)))");
+    ASSERT_EQ(res.params.size(), 1);
+    EXPECT_DOUBLE_EQ(std::get<double>(res.params[0]), 100.0);
+}
+
+TEST(SqlGeneratorTest, NotInSubqueryGeneration) {
+    MockSqliteDialect dialect;
+    SqlGenerator gen(dialect);
+
+    ColumnHandle user_id("users", "id");
+    ColumnHandle amount("orders", "amount");
+    SubqueryExpr sub("orders", {"user_id"}, (amount > 50.0).node);
+
+    auto res = gen.generate_select("users", {"id"}, user_id.not_in(sub).node);
+
+    EXPECT_EQ(res.sql, "SELECT \"id\" FROM \"users\" WHERE (\"users\".\"id\" NOT IN (SELECT \"user_id\" FROM \"orders\" WHERE (\"orders\".\"amount\" > ?)))");
+    ASSERT_EQ(res.params.size(), 1);
+    EXPECT_DOUBLE_EQ(std::get<double>(res.params[0]), 50.0);
+}
+
+TEST(SqlGeneratorTest, CteParametersFollowDefinitionOrder) {
+    MockSqliteDialect dialect;
+    SqlGenerator gen(dialect);
+
+    ColumnHandle order_amount("orders", "amount");
+    ColumnHandle refund_amount("refunds", "amount");
+    ColumnHandle user_id("users", "id");
+
+    CteClause order_users{
+        "order_users",
+        SubqueryExpr("orders", {"user_id"}, (order_amount > 100.0).node),
+        false
+    };
+    CteClause refund_users{
+        "refund_users",
+        SubqueryExpr("refunds", {"user_id"}, (refund_amount >= 25).node, true),
+        false
+    };
+
+    auto res = gen.generate_cte_select(
+        {order_users, refund_users},
+        "users",
+        {"id", "name"},
+        (user_id > 5).node
+    );
+
+    EXPECT_EQ(res.sql, "WITH \"order_users\" AS (SELECT \"user_id\" FROM \"orders\" WHERE (\"orders\".\"amount\" > ?)), \"refund_users\" AS (SELECT DISTINCT \"user_id\" FROM \"refunds\" WHERE (\"refunds\".\"amount\" >= ?)) SELECT \"id\", \"name\" FROM \"users\" WHERE (\"users\".\"id\" > ?)");
+    ASSERT_EQ(res.params.size(), 3);
+    EXPECT_DOUBLE_EQ(std::get<double>(res.params[0]), 100.0);
+    EXPECT_EQ(std::get<int64_t>(res.params[1]), 25);
+    EXPECT_EQ(std::get<int64_t>(res.params[2]), 5);
 }
 
 TEST(SqlGeneratorTest, DateTimeFunctionsSqlite) {
@@ -1071,6 +1265,21 @@ TEST(SqlGeneratorTest, CteGeneration) {
     EXPECT_EQ(std::get<double>(res.params[0]), 100.0);
 }
 
+TEST(SqlGeneratorTest, ScalarSubqueryGeneration) {
+    MockSqliteDialect dialect;
+    SqlGenerator gen(dialect);
+
+    ColumnHandle amount("orders", "amount");
+    SubqueryExpr sub("orders", {"amount"}, nullptr, false);
+
+    // SubqueryExpr is not implicitly convertible to Expr; wrap it explicitly.
+    Expr max_amount(std::make_shared<expr::SubqueryExpr>(sub));
+    auto res = gen.generate_expression((amount >= max_amount).node);
+
+    EXPECT_EQ(res.sql, "(\"orders\".\"amount\" >= (SELECT \"amount\" FROM \"orders\"))");
+    EXPECT_TRUE(res.params.empty());
+}
+
 TEST(SqlGeneratorTest, MultiTableJoinGeneration) {
     MockSqliteDialect dialect;
     SqlGenerator gen(dialect);
@@ -1092,6 +1301,185 @@ TEST(SqlGeneratorTest, MultiTableJoinGeneration) {
     );
 
     EXPECT_EQ(res.sql, "SELECT \"users\".\"id\", \"users\".\"name\", \"orders\".\"id\", \"orders\".\"amount\", \"order_items\".\"id\", \"order_items\".\"product\" FROM \"users\" INNER JOIN \"orders\" ON (\"users\".\"id\" = \"orders\".\"user_id\") LEFT JOIN \"order_items\" ON (\"orders\".\"id\" = \"order_items\".\"order_id\")");
+}
+
+TEST(QueryBuilderSqlTest, ExistsAndNotExistsBuilderOverloads) {
+    CapturingConnection conn;
+    DbContext<sqlite> db(conn);
+    auto orders = query_builder_orders_table();
+
+    auto order_query = db.from(orders);
+    order_query.where(orders["amount"] > 100.0);
+
+    SqlGenerator gen(conn.dialect());
+    auto exists_res = gen.generate_select("users", {"id"}, exists(order_query).node);
+    EXPECT_EQ(exists_res.sql, "SELECT \"id\" FROM \"users\" WHERE EXISTS (SELECT \"id\", \"user_id\", \"amount\" FROM \"orders\" WHERE (\"orders\".\"amount\" > ?))");
+    ASSERT_EQ(exists_res.params.size(), 1);
+    EXPECT_DOUBLE_EQ(std::get<double>(exists_res.params[0]), 100.0);
+
+    auto not_exists_res = gen.generate_select("users", {"id"}, not_exists(order_query).node);
+    EXPECT_EQ(not_exists_res.sql, "SELECT \"id\" FROM \"users\" WHERE NOT EXISTS (SELECT \"id\", \"user_id\", \"amount\" FROM \"orders\" WHERE (\"orders\".\"amount\" > ?))");
+    ASSERT_EQ(not_exists_res.params.size(), 1);
+    EXPECT_DOUBLE_EQ(std::get<double>(not_exists_res.params[0]), 100.0);
+}
+
+TEST(QueryBuilderSqlTest, CteUsesSourceProjectionAndDropsSourceClauses) {
+    CapturingConnection conn;
+    DbContext<sqlite> db(conn);
+    auto users = query_builder_users_table();
+    auto orders = query_builder_orders_table();
+
+    auto source = db.from(orders);
+    source.where(orders["amount"] > 100.0)
+          .distinct()
+          .order_by_desc(orders["amount"])
+          .limit(10)
+          .offset(5)
+          .group_by(orders["user_id"])
+          .having(orders["amount"] > 200.0);
+
+    auto outer = db.from(users);
+    outer.with_cte("high_value_orders", source);
+    outer.to_list();
+
+    EXPECT_EQ(conn.last_sql(), "WITH \"high_value_orders\" AS (SELECT DISTINCT \"id\", \"user_id\", \"amount\" FROM \"orders\" WHERE (\"orders\".\"amount\" > ?)) SELECT \"id\", \"name\" FROM \"users\"");
+
+    auto single_column_outer = db.from(users);
+    single_column_outer.with_cte("order_user_ids", source.as_subquery(orders["user_id"]));
+    single_column_outer.to_list();
+
+    EXPECT_EQ(conn.last_sql(), "WITH \"order_user_ids\" AS (SELECT DISTINCT \"user_id\" FROM \"orders\" WHERE (\"orders\".\"amount\" > ?)) SELECT \"id\", \"name\" FROM \"users\"");
+}
+
+TEST(QueryBuilderSqlTest, CteWithoutDeclaredColumnsEmitsSelectStar) {
+    CapturingConnection conn;
+    DbContext<sqlite> db(conn);
+    auto users = query_builder_users_table();
+    auto empty_table = table<QueryBuilderUser>("empty_users");
+
+    auto source = db.from(empty_table);
+    auto outer = db.from(users);
+    outer.with_cte("empty_cte", source);
+    outer.to_list();
+
+    EXPECT_EQ(conn.last_sql(),
+              "WITH \"empty_cte\" AS (SELECT * FROM \"empty_users\") "
+              "SELECT \"id\", \"name\" FROM \"users\"");
+}
+
+TEST(QueryBuilderSqlTest, MixedJoinChainGeneratesJoinTypesInOrder) {
+    CapturingConnection conn;
+    DbContext<sqlite> db(conn);
+    auto users = query_builder_users_table();
+    auto orders = query_builder_orders_table();
+    auto accounts = query_builder_accounts_table();
+
+    auto query = db.from(users)
+        .left_join(orders).on(users["id"] == orders["user_id"])
+        .join(accounts).on(accounts["user_id"] == users["id"])
+        .where(accounts["currency"] == "USD")
+        .order_by_desc(orders["amount"])
+        .limit(5)
+        .offset(2);
+    query.to_list();
+
+    EXPECT_EQ(conn.last_sql(), "SELECT \"users\".\"id\", \"users\".\"name\", \"orders\".\"id\", \"orders\".\"user_id\", \"orders\".\"amount\", \"accounts\".\"id\", \"accounts\".\"user_id\", \"accounts\".\"currency\", \"accounts\".\"balance\" FROM \"users\" LEFT JOIN \"orders\" ON (\"users\".\"id\" = \"orders\".\"user_id\") INNER JOIN \"accounts\" ON (\"accounts\".\"user_id\" = \"users\".\"id\") WHERE (\"accounts\".\"currency\" = ?) ORDER BY \"orders\".\"amount\" DESC LIMIT 5 OFFSET 2");
+}
+
+TEST(QueryBuilderSqlTest, SetOperationCountIgnoresOrderingAndPagination) {
+    CapturingConnection conn;
+    DbContext<sqlite> db(conn);
+    auto users = query_builder_users_table();
+
+    auto first = db.from(users);
+    first.where(users["id"] > 0);
+    auto second = db.from(users);
+    second.where(users["id"] < 100);
+
+    auto combined = first.union_all(second);
+    combined.order_by_desc(users["name"]).limit(10).offset(5);
+
+    EXPECT_EQ(combined.count(), 0u);
+    EXPECT_EQ(conn.last_sql(), "SELECT COUNT(*) FROM (SELECT \"id\", \"name\" FROM \"users\" WHERE (\"users\".\"id\" > ?) UNION ALL SELECT \"id\", \"name\" FROM \"users\" WHERE (\"users\".\"id\" < ?)) \"_sub\"");
+}
+
+TEST(QueryBuilderSqlTest, SetOperationCopiesOnlyOperandProjectionWhereAndDistinct) {
+    CapturingConnection conn;
+    DbContext<sqlite> db(conn);
+    auto users = query_builder_users_table();
+
+    auto base = db.from(users);
+    base.where(users["id"] > 0);
+
+    auto operand = db.from(users);
+    operand.where(users["id"] < 100)
+           .distinct()
+           .order_by_desc(users["name"])
+           .limit(5)
+           .offset(2)
+           .group_by(users["name"])
+           .having(users["id"] > 3);
+
+    auto combined = base.union_with(operand);
+    combined.to_list();
+
+    EXPECT_EQ(conn.last_sql(),
+              "SELECT \"id\", \"name\" FROM \"users\" WHERE (\"users\".\"id\" > ?) "
+              "UNION SELECT DISTINCT \"id\", \"name\" FROM \"users\" WHERE (\"users\".\"id\" < ?)");
+}
+
+TEST(QueryBuilderSqlTest, CteIsDroppedByJoinedSetOperationAndMutationTerminals) {
+    CapturingConnection conn;
+    DbContext<sqlite> db(conn);
+    auto users = query_builder_users_table();
+    auto orders = query_builder_orders_table();
+
+    auto cte_source = db.from(orders);
+    cte_source.where(orders["amount"] > 100.0);
+
+    auto join_base = db.from(users);
+    join_base.with_cte("high_value_orders", cte_source);
+    auto joined = join_base.join(orders).on(users["id"] == orders["user_id"]);
+    joined.to_list();
+    EXPECT_EQ(conn.last_sql(),
+              "SELECT \"users\".\"id\", \"users\".\"name\", \"orders\".\"id\", \"orders\".\"user_id\", \"orders\".\"amount\" "
+              "FROM \"users\" INNER JOIN \"orders\" ON (\"users\".\"id\" = \"orders\".\"user_id\")");
+    EXPECT_EQ(conn.last_sql().find("WITH"), std::string::npos);
+
+    auto set_left = db.from(users);
+    set_left.with_cte("high_value_orders", cte_source);
+    set_left.where(users["id"] > 0);
+    auto set_right = db.from(users);
+    set_right.where(users["id"] < 100);
+    set_left.union_with(set_right).to_list();
+    EXPECT_EQ(conn.last_sql(),
+              "SELECT \"id\", \"name\" FROM \"users\" WHERE (\"users\".\"id\" > ?) "
+              "UNION SELECT \"id\", \"name\" FROM \"users\" WHERE (\"users\".\"id\" < ?)");
+    EXPECT_EQ(conn.last_sql().find("WITH"), std::string::npos);
+
+    auto mutation = db.from(users);
+    mutation.with_cte("high_value_orders", cte_source);
+    mutation.where(users["id"] > 0);
+
+    mutation.update({users["name"] = "updated"});
+    EXPECT_EQ(conn.last_sql(),
+              "UPDATE \"users\" SET \"name\" = ? WHERE (\"users\".\"id\" > ?)");
+    EXPECT_EQ(conn.last_sql().find("WITH"), std::string::npos);
+
+    mutation.remove();
+    EXPECT_EQ(conn.last_sql(),
+              "DELETE FROM \"users\" WHERE (\"users\".\"id\" > ?)");
+    EXPECT_EQ(conn.last_sql().find("WITH"), std::string::npos);
+
+    mutation.prepare_update<int>({users["name"] = param<int>(0)});
+    EXPECT_EQ(conn.last_sql(),
+              "UPDATE \"users\" SET \"name\" = ? WHERE (\"users\".\"id\" > ?)");
+    EXPECT_EQ(conn.last_sql().find("WITH"), std::string::npos);
+
+    mutation.prepare_remove();
+    EXPECT_EQ(conn.last_sql(),
+              "DELETE FROM \"users\" WHERE (\"users\".\"id\" > ?)");
+    EXPECT_EQ(conn.last_sql().find("WITH"), std::string::npos);
 }
 
 // ============================================================================
@@ -1267,6 +1655,796 @@ TEST(SqlGeneratorTest, OracleCreateTable) {
     EXPECT_TRUE(result.params.empty());
 }
 
+TEST(SqlGeneratorTest, CteGenerationWithGroupByAndHaving) {
+    MockSqliteDialect dialect;
+    SqlGenerator gen(dialect);
 
+    ColumnHandle dept("dept");
+    ColumnHandle salary("salary");
+    SubqueryExpr sub("employees", {"dept", "salary"}, nullptr, false);
 
+    CteClause cte{"dept_salaries", sub, false};
+    auto res = gen.generate_cte_select(
+        {cte},
+        "dept_salaries",
+        {"dept"},
+        std::nullopt,
+        {},
+        std::nullopt,
+        std::nullopt,
+        false,
+        {dept.ref},
+        (salary > 50000).node
+    );
+
+    EXPECT_EQ(res.sql, "WITH \"dept_salaries\" AS (SELECT \"dept\", \"salary\" FROM \"employees\") SELECT \"dept\" FROM \"dept_salaries\" GROUP BY \"dept\" HAVING (\"salary\" > ?)");
+    ASSERT_EQ(res.params.size(), 1);
+    EXPECT_EQ(std::get<int64_t>(res.params[0]), 50000);
+}
+
+TEST(SqlGeneratorTest, JoinedCountGeneration) {
+    MockSqliteDialect dialect;
+    SqlGenerator gen(dialect);
+
+    ColumnHandle user_id("users", "id");
+    ColumnHandle order_user_id("orders", "user_id");
+    ColumnHandle amount("orders", "amount");
+
+    JoinClause j1{"INNER JOIN", "orders", (user_id == order_user_id).node};
+
+    auto res = gen.generate_joined_count(
+        "users",
+        {j1},
+        (amount > 100.0).node
+    );
+
+    EXPECT_EQ(res.sql, "SELECT COUNT(*) FROM \"users\" INNER JOIN \"orders\" ON (\"users\".\"id\" = \"orders\".\"user_id\") WHERE (\"orders\".\"amount\" > ?)");
+    ASSERT_EQ(res.params.size(), 1);
+    EXPECT_DOUBLE_EQ(std::get<double>(res.params[0]), 100.0);
+}
+
+TEST(SqlGeneratorTest, SetOperationCountGeneration) {
+    MockSqliteDialect dialect;
+    SqlGenerator gen(dialect);
+
+    ColumnHandle age("users", "age");
+
+    SetOpClause op{
+        SetOpType::Union,
+        "users",
+        {"id", "name", "age"},
+        (age >= 30).node,
+        false
+    };
+
+    auto res = gen.generate_set_operation_count(
+        "users",
+        {"id", "name", "age"},
+        (age <= 20).node,
+        false,
+        {op}
+    );
+
+    EXPECT_EQ(res.sql, "SELECT COUNT(*) FROM (SELECT \"id\", \"name\", \"age\" FROM \"users\" WHERE (\"users\".\"age\" <= ?) UNION SELECT \"id\", \"name\", \"age\" FROM \"users\" WHERE (\"users\".\"age\" >= ?)) \"_sub\"");
+    ASSERT_EQ(res.params.size(), 2);
+    EXPECT_EQ(std::get<int64_t>(res.params[0]), 20);
+    EXPECT_EQ(std::get<int64_t>(res.params[1]), 30);
+}
+
+TEST(ReviewFixesTest, InsertEmptyColumnsDefaultValues) {
+    MockSqliteDialect dialect;
+    SqlGenerator gen(dialect);
+
+    auto res = gen.generate_insert("users", {}, {});
+    EXPECT_EQ(res.sql, "INSERT INTO \"users\" DEFAULT VALUES");
+}
+
+TEST(ReviewFixesTest, SetOperationEmptyColumnsEmitsStar) {
+    MockSqliteDialect dialect;
+    SqlGenerator gen(dialect);
+
+    SetOpClause op{
+        SetOpType::Union,
+        "other_users",
+        {},
+        std::nullopt,
+        false
+    };
+
+    auto res = gen.generate_set_operation("users", {}, std::nullopt, false, {op});
+    EXPECT_EQ(res.sql, "SELECT * FROM \"users\" UNION SELECT * FROM \"other_users\"");
+}
+
+TEST(ReviewFixesTest, CreateTableAutoIncWithAdditionalPk) {
+    MockSqliteDialect dialect;
+    SqlGenerator gen(dialect);
+
+    std::vector<ColumnInfo> cols = {
+        {"id", SqlType::Integer, true, true, true, false},
+        {"tenant_id", SqlType::Integer, false, false, true, false},
+        {"name", SqlType::Text, false, false, false, false}
+    };
+
+    auto res = gen.generate_create_table("users", cols);
+    // Should NOT have duplicate PRIMARY KEY
+    EXPECT_EQ(res.sql, "CREATE TABLE IF NOT EXISTS \"users\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT, \"tenant_id\" INTEGER NOT NULL, \"name\" TEXT)");
+}
+
+TEST(ReviewFixesTest, AggregateUsesDialectFunctionName) {
+    class CustomDialect : public MockSqliteDialect {
+    public:
+        std::string function_name(std::string_view name) const override {
+            if (name == "COUNT") return "CUSTOM_COUNT";
+            return std::string(name);
+        }
+    };
+
+    CustomDialect dialect;
+    SqlGenerator gen(dialect);
+
+    auto res = gen.generate_aggregate("COUNT", "users", "*", std::nullopt);
+    EXPECT_EQ(res.sql, "SELECT CUSTOM_COUNT(*) FROM \"users\"");
+}
+
+TEST(ReviewFixesTest, TableAndColumnAcceptStringView) {
+    struct TestItem {
+        int id;
+        std::string val;
+    };
+
+    std::string_view col_name_sv = "id";
+    std::string_view tbl_name_sv = "items";
+
+    auto c1 = column(col_name_sv, &TestItem::id, primary_key);
+    auto c2 = column(std::string_view("val"), &TestItem::val);
+    auto t = table<TestItem>(tbl_name_sv, c1, c2);
+
+    auto handle = t[col_name_sv];
+    EXPECT_EQ(handle.ref.table_name, "items");
+    EXPECT_EQ(handle.ref.column_name, "id");
+}
+
+TEST(ReviewFixesTest, InsertEmptyColumnsWithReturningMssqlOutput) {
+    MockMssqlDialect dialect;
+    SqlGenerator gen(dialect);
+
+    auto res = gen.generate_insert("users", {}, {}, "id");
+    EXPECT_EQ(res.sql, "INSERT INTO [users] OUTPUT INSERTED.[id] DEFAULT VALUES");
+}
+
+TEST(ReviewFixesTest, InsertEmptyColumnsWithReturningSqliteReturning) {
+    MockSqliteDialect dialect;
+    SqlGenerator gen(dialect);
+
+    auto res = gen.generate_insert("users", {}, {}, "id");
+    EXPECT_EQ(res.sql, "INSERT INTO \"users\" DEFAULT VALUES RETURNING \"id\"");
+}
+
+#ifdef CPPLINQ_HAS_POSTGRES
+TEST(ReviewFixesTest, PostgresQuoteIdAndReturningEscapesDoubleQuotes) {
+    PostgresDialect dialect;
+    EXPECT_EQ(dialect.quote_id("user\"name"), "\"user\"\"name\"");
+    EXPECT_EQ(dialect.returning_clause("user\"name"), " RETURNING \"user\"\"name\"");
+}
+
+TEST(ReviewFixesTest, PostgresPolymorphicDestructorAndQuoteId) {
+    std::unique_ptr<ISqlDialect> dialect = std::make_unique<PostgresDialect>();
+    EXPECT_EQ(dialect->quote_id("user\"name"), "\"user\"\"name\"");
+    EXPECT_EQ(dialect->returning_clause("user\"name"), " RETURNING \"user\"\"name\"");
+}
+#endif
+
+#ifdef CPPLINQ_HAS_MSSQL
+TEST(ReviewFixesTest, MssqlCreateTablePrefixEscapesSingleQuotes) {
+    MssqlDialect dialect;
+    EXPECT_EQ(dialect.create_table_prefix("user'table"), "IF OBJECT_ID(N'user''table', N'U') IS NULL CREATE TABLE [user'table]");
+}
+
+TEST(ReviewFixesTest, MssqlUpsertEmptyUpdateColumns) {
+    MssqlDialect dialect;
+    auto sql = dialect.generate_upsert("users", {"id", "name"}, {"id"}, {});
+    EXPECT_EQ(sql, "MERGE INTO [users] WITH (HOLDLOCK) AS [target] USING (VALUES (?, ?)) AS [source] ([id], [name]) ON ([target].[id] = [source].[id]) WHEN NOT MATCHED THEN INSERT ([id], [name]) VALUES ([source].[id], [source].[name]);");
+}
+
+TEST(ReviewFixesTest, MssqlUpsertEmptyInsertColumnsThrows) {
+    MssqlDialect dialect;
+    EXPECT_THROW(dialect.generate_upsert("users", {}, {"id"}, {"name"}), std::invalid_argument);
+}
+
+TEST(ReviewFixesTest, MssqlUpsertEmptyConflictColumnsThrows) {
+    MssqlDialect dialect;
+    EXPECT_THROW(dialect.generate_upsert("users", {"id", "name"}, {}, {"name"}), std::invalid_argument);
+}
+
+TEST(ReviewFixesTest, MssqlLimitZeroThrowsInvalidArgument) {
+    MssqlDialect dialect;
+    EXPECT_THROW(dialect.limit_offset(0, std::nullopt), std::invalid_argument);
+    EXPECT_THROW(dialect.limit_offset(0, 10), std::invalid_argument);
+}
+#endif
+
+#ifdef CPPLINQ_HAS_MYSQL
+TEST(ReviewFixesTest, MysqlFunctionNameLengthToCharLength) {
+    MysqlDialect dialect;
+    EXPECT_EQ(dialect.function_name("LENGTH"), "CHAR_LENGTH");
+    EXPECT_EQ(dialect.function_name("SUBSTR"), "SUBSTRING");
+    EXPECT_EQ(dialect.function_name("UPPER"), "UPPER");
+}
+
+TEST(ReviewFixesTest, MysqlUpsertEmptyUpdateColumnsWithConflictColumns) {
+    MysqlDialect dialect;
+    auto sql = dialect.generate_upsert("users", {"id", "name"}, {"id"}, {});
+    EXPECT_EQ(sql, "INSERT INTO `users` (`id`, `name`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `id` = `id`");
+}
+
+TEST(ReviewFixesTest, MysqlUpsertEmptyUpdateColumnsFallbackToInsertColumns) {
+    MysqlDialect dialect;
+    auto sql = dialect.generate_upsert("users", {"name"}, {}, {});
+    EXPECT_EQ(sql, "INSERT INTO `users` (`name`) VALUES (?) ON DUPLICATE KEY UPDATE `name` = `name`");
+}
+
+TEST(ReviewFixesTest, MysqlUpsertEmptyInsertColumnsThrows) {
+    MysqlDialect dialect;
+    EXPECT_THROW(dialect.generate_upsert("users", {}, {}, {}), std::invalid_argument);
+}
+#endif
+
+#ifdef CPPLINQ_HAS_SQLITE
+TEST(ReviewFixesTest, SqliteQuoteIdAndReturningEscapesDoubleQuotes) {
+    SqliteDialect dialect;
+    EXPECT_EQ(dialect.quote_id("user\"name"), "\"user\"\"name\"");
+    EXPECT_EQ(dialect.returning_clause("user\"name"), " RETURNING \"user\"\"name\"");
+}
+
+TEST(ReviewFixesTest, SqliteLimitOffsetWithoutLimitEmitsLimitMinusOne) {
+    SqliteDialect dialect;
+    EXPECT_EQ(dialect.limit_offset(10, 5), " LIMIT 10 OFFSET 5");
+    EXPECT_EQ(dialect.limit_offset(10, std::nullopt), " LIMIT 10");
+    EXPECT_EQ(dialect.limit_offset(std::nullopt, 5), " LIMIT -1 OFFSET 5");
+    EXPECT_EQ(dialect.limit_offset(std::nullopt, std::nullopt), "");
+}
+
+TEST(ReviewFixesTest, SqliteExtractPartFuncSupportsTimeParts) {
+    SqliteDialect dialect;
+    EXPECT_EQ(dialect.extract_part_func("YEAR", "ts"), "CAST(strftime('%Y', ts) AS INTEGER)");
+    EXPECT_EQ(dialect.extract_part_func("MONTH", "ts"), "CAST(strftime('%m', ts) AS INTEGER)");
+    EXPECT_EQ(dialect.extract_part_func("DAY", "ts"), "CAST(strftime('%d', ts) AS INTEGER)");
+    EXPECT_EQ(dialect.extract_part_func("HOUR", "ts"), "CAST(strftime('%H', ts) AS INTEGER)");
+    EXPECT_EQ(dialect.extract_part_func("MINUTE", "ts"), "CAST(strftime('%M', ts) AS INTEGER)");
+    EXPECT_EQ(dialect.extract_part_func("SECOND", "ts"), "CAST(strftime('%S', ts) AS INTEGER)");
+    EXPECT_EQ(dialect.extract_part_func("OTHER", "ts"), "strftime('OTHER', ts)");
+}
+
+TEST(ReviewFixesTest, SqliteDateAddDaysRemovesPlusPrefix) {
+    SqliteDialect dialect;
+    EXPECT_EQ(dialect.date_add_days_func("ts", "-7"), "date(ts, (-7) || ' days')");
+    EXPECT_EQ(dialect.date_add_days_func("ts", "7"), "date(ts, (7) || ' days')");
+}
+
+TEST(ReviewFixesTest, SqlitePolymorphicDestructor) {
+    std::unique_ptr<ISqlDialect> dialect = std::make_unique<SqliteDialect>();
+    EXPECT_EQ(dialect->placeholder(0), "?");
+}
+#endif
+
+#if defined(CPPLINQ_HAS_MSSQL) || defined(CPPLINQ_HAS_MYSQL) || defined(CPPLINQ_HAS_POSTGRES) || defined(CPPLINQ_HAS_INFORMIX) || defined(CPPLINQ_HAS_ORACLE)
+TEST(ReviewFixesTest, OdbcUtilsNegativeScaleAppendsZeros) {
+    using namespace cpplinq::detail::odbc;
+    SQL_NUMERIC_STRUCT ns{};
+    ns.sign = 1;
+    ns.precision = 5;
+    ns.scale = -3;
+    ns.val[0] = 42;
+    std::string s = numeric_struct_to_string(ns);
+    EXPECT_EQ(s, "42000");
+
+    ns.sign = 0;
+    EXPECT_EQ(numeric_struct_to_string(ns), "-42000");
+}
+
+TEST(ReviewFixesTest, OdbcUtilsStringToNumericLeadingZeroPrecisionAndScaleClamping) {
+    using namespace cpplinq::detail::odbc;
+    auto ns = string_to_numeric_struct("00012.34");
+    EXPECT_EQ(ns.scale, 2);
+    EXPECT_EQ(ns.precision, 4);
+    EXPECT_EQ(numeric_struct_to_string(ns), "12.34");
+
+    auto ns_zero = string_to_numeric_struct("000");
+    EXPECT_EQ(ns_zero.scale, 0);
+    EXPECT_EQ(ns_zero.precision, 1);
+    EXPECT_EQ(numeric_struct_to_string(ns_zero), "0");
+
+    auto ns_small = string_to_numeric_struct("0.05");
+    EXPECT_EQ(ns_small.scale, 2);
+    EXPECT_EQ(ns_small.precision, 2);
+    EXPECT_EQ(numeric_struct_to_string(ns_small), "0.05");
+
+    std::string large_scale = "1." + std::string(50, '9');
+    auto ns_clamp = string_to_numeric_struct(large_scale);
+    EXPECT_EQ(ns_clamp.scale, 38);
+    EXPECT_EQ(ns_clamp.precision, 38);
+    EXPECT_EQ(numeric_struct_to_string(ns_clamp), "1." + std::string(38, '9'));
+
+    auto ns_default_scale = string_to_numeric_struct(large_scale, 0, 2);
+    EXPECT_EQ(ns_default_scale.scale, 2);
+    EXPECT_EQ(numeric_struct_to_string(ns_default_scale), "1.99");
+}
+#endif
+
+#ifdef CPPLINQ_HAS_SQLITE
+TEST(QueryBuilderCoverageTest, JoinedCountAndFirstAndWhere) {
+    DbContext<sqlite> db(":memory:");
+    auto users = query_builder_users_table();
+    auto orders = query_builder_orders_table();
+    auto accounts = query_builder_accounts_table();
+
+    db.ensure_table(users);
+    db.ensure_table(orders);
+    db.ensure_table(accounts);
+
+    db.insert(users, QueryBuilderUser{1, "Alice"});
+    db.insert(users, QueryBuilderUser{2, "Bob"});
+    db.insert(users, QueryBuilderUser{3, "Charlie"});
+
+    db.insert(orders, QueryBuilderOrder{101, 1, 100.0});
+    db.insert(orders, QueryBuilderOrder{102, 1, 200.0});
+    db.insert(orders, QueryBuilderOrder{103, 2, 50.0});
+
+    db.insert(accounts, QueryBuilderAccount{201, 1, "USD", 1000.0});
+
+    // 1. joined.count() on Inner join without WHERE (exercises params.empty() branch)
+    auto jq_inner = db.from(users).join(orders).on(users["id"] == orders["user_id"]);
+    EXPECT_EQ(jq_inner.count(), 3u);
+
+    // 2. joined.count() on Inner join with WHERE (exercises params not empty branch)
+    auto jq_inner_where = db.from(users).join(orders).on(users["id"] == orders["user_id"])
+                            .where(orders["amount"] > 75.0);
+    EXPECT_EQ(jq_inner_where.count(), 2u);
+
+    // 3. joined.count() on Left join without WHERE
+    auto jq_left = db.from(users).left_join(orders).on(users["id"] == orders["user_id"]);
+    EXPECT_EQ(jq_left.count(), 4u); // Alice (2), Bob (1), Charlie (1 null)
+
+    // 4. joined.count() on Left join with WHERE
+    auto jq_left_where = db.from(users).left_join(orders).on(users["id"] == orders["user_id"])
+                           .where(users["name"] == "Alice");
+    EXPECT_EQ(jq_left_where.count(), 2u);
+
+    // 5. joined.count() with condition matching 0 rows
+    auto jq_zero = db.from(users).join(orders).on(users["id"] == orders["user_id"])
+                     .where(users["name"] == "Nobody");
+    EXPECT_EQ(jq_zero.count(), 0u);
+
+    // 6. joined.first() on Inner join with data
+    auto first_inner = db.from(users).join(orders).on(users["id"] == orders["user_id"])
+                         .order_by(orders["amount"])
+                         .first();
+    ASSERT_TRUE(first_inner.has_value());
+    EXPECT_EQ(first_inner->first.name, "Bob");
+    EXPECT_DOUBLE_EQ(first_inner->second.amount, 50.0);
+
+    // 7. joined.first() on Inner join with no matching rows -> nullopt
+    auto first_none = db.from(users).join(orders).on(users["id"] == orders["user_id"])
+                        .where(users["name"] == "Nobody")
+                        .first();
+    EXPECT_FALSE(first_none.has_value());
+
+    // 8. joined.first() on Left join matching row
+    auto first_left = db.from(users).left_join(orders).on(users["id"] == orders["user_id"])
+                        .where(users["name"] == "Alice")
+                        .order_by(orders["amount"])
+                        .first();
+    ASSERT_TRUE(first_left.has_value());
+    EXPECT_EQ(first_left->first.name, "Alice");
+    ASSERT_TRUE(first_left->second.has_value());
+    EXPECT_DOUBLE_EQ(first_left->second->amount, 100.0);
+
+    // 9. joined.first() on Left join non-matching row (second is nullopt)
+    auto first_left_null = db.from(users).left_join(orders).on(users["id"] == orders["user_id"])
+                             .where(users["name"] == "Charlie")
+                             .first();
+    ASSERT_TRUE(first_left_null.has_value());
+    EXPECT_EQ(first_left_null->first.name, "Charlie");
+    EXPECT_FALSE(first_left_null->second.has_value());
+
+    // 10. joined.where(...) chaining
+    auto jq_chained = db.from(users).join(orders).on(users["id"] == orders["user_id"])
+                        .where(users["id"] == 1)
+                        .where(orders["amount"] > 150.0);
+    auto chained_list = jq_chained.to_list();
+    ASSERT_EQ(chained_list.size(), 1u);
+    EXPECT_EQ(chained_list[0].first.name, "Alice");
+    EXPECT_DOUBLE_EQ(chained_list[0].second.amount, 200.0);
+
+    // 11. joined order_by_desc and then_by / then_by_desc
+    auto jq_orders = db.from(users).join(orders).on(users["id"] == orders["user_id"])
+                       .order_by_desc(users["id"])
+                       .then_by(orders["amount"])
+                       .then_by_desc(orders["id"])
+                       .limit(2)
+                       .offset(0)
+                       .to_list();
+    EXPECT_EQ(jq_orders.size(), 2u);
+
+    // 12. Joined3QueryBuilder chaining where, first, to_list with left joins
+    auto j3 = db.from(users)
+                .join(orders).on(users["id"] == orders["user_id"])
+                .join(accounts).on(accounts["user_id"] == users["id"])
+                .where(users["name"] == "Alice")
+                .where(orders["amount"] > 150.0);
+    auto j3_list = j3.to_list();
+    ASSERT_EQ(j3_list.size(), 1u);
+    EXPECT_EQ(std::get<0>(j3_list[0]).name, "Alice");
+    EXPECT_DOUBLE_EQ(std::get<1>(j3_list[0]).amount, 200.0);
+    EXPECT_EQ(std::get<2>(j3_list[0]).currency, "USD");
+
+    auto j3_first = j3.first();
+    ASSERT_TRUE(j3_first.has_value());
+
+    auto j3_none = db.from(users)
+                     .join(orders).on(users["id"] == orders["user_id"])
+                     .join(accounts).on(accounts["user_id"] == users["id"])
+                     .where(users["name"] == "Nobody")
+                     .first();
+    EXPECT_FALSE(j3_none.has_value());
+
+    // 3-way Left join where joined tables have no matching rows -> optional is nullopt
+    auto j3_left = db.from(users)
+                     .left_join(orders).on(users["id"] == orders["user_id"])
+                     .left_join(accounts).on(accounts["user_id"] == users["id"])
+                     .where(users["name"] == "Charlie")
+                     .order_by_desc(users["id"])
+                     .then_by(users["name"])
+                     .then_by_desc(users["name"])
+                     .limit(10)
+                     .offset(0);
+    auto j3_left_res = j3_left.to_list();
+    ASSERT_EQ(j3_left_res.size(), 1u);
+    EXPECT_EQ(std::get<0>(j3_left_res[0]).name, "Charlie");
+    EXPECT_FALSE(std::get<1>(j3_left_res[0]).has_value());
+    EXPECT_FALSE(std::get<2>(j3_left_res[0]).has_value());
+}
+
+TEST(QueryBuilderCoverageTest, QueryBuilderTerminalsAndEdgeCases) {
+    DbContext<sqlite> db(":memory:");
+    auto users = query_builder_users_table();
+    auto orders = query_builder_orders_table();
+
+    auto empty_orders = table<QueryBuilderOrder>("empty_orders",
+        column("id", &QueryBuilderOrder::id, primary_key),
+        column("user_id", &QueryBuilderOrder::user_id),
+        column("amount", &QueryBuilderOrder::amount));
+
+    db.ensure_table(users);
+    db.ensure_table(orders);
+    db.ensure_table(empty_orders);
+
+    db.insert(users, QueryBuilderUser{1, "Alice"});
+    db.insert(users, QueryBuilderUser{2, "Bob"});
+    db.insert(users, QueryBuilderUser{3, "Alice"}); // duplicate name
+
+    db.insert(orders, QueryBuilderOrder{1, 1, 10.0});
+    db.insert(orders, QueryBuilderOrder{2, 1, 20.0});
+    db.insert(orders, QueryBuilderOrder{3, 2, 30.0});
+
+    // 1. count_distinct with empty column expr -> throws DbException
+    try {
+        db.from(users).count_distinct(expr::Expr{});
+        FAIL() << "Expected DbException";
+    } catch (const DbException& ex) {
+        EXPECT_STREQ(ex.what(), "Column name cannot be empty for count_distinct");
+    }
+
+    // count_distinct without WHERE (params empty, line 997)
+    EXPECT_EQ(db.from(users).count_distinct(users["name"]), 2u);
+
+    // count_distinct with WHERE (params not empty, line 1000)
+    EXPECT_EQ(db.from(users).where(users["id"] <= 2).count_distinct(users["name"]), 2u);
+
+    // count_distinct matching 0 rows
+    EXPECT_EQ(db.from(users).where(users["name"] == "Nobody").count_distinct(users["name"]), 0u);
+
+    // 2. avg, sum, min_val, max_val on empty tables -> std::nullopt
+    EXPECT_FALSE(db.from(empty_orders).avg(empty_orders["amount"]).has_value());
+    EXPECT_FALSE(db.from(empty_orders).sum(empty_orders["amount"]).has_value());
+    EXPECT_FALSE(db.from(empty_orders).min_val(empty_orders["amount"]).has_value());
+    EXPECT_FALSE(db.from(empty_orders).max_val(empty_orders["amount"]).has_value());
+
+    // avg, sum, min_val, max_val on tables with data without WHERE
+    auto avg_val = db.from(orders).avg(orders["amount"]);
+    ASSERT_TRUE(avg_val.has_value());
+    EXPECT_DOUBLE_EQ(*avg_val, 20.0);
+
+    auto sum_val = db.from(orders).sum(orders["amount"]);
+    ASSERT_TRUE(sum_val.has_value());
+    EXPECT_DOUBLE_EQ(*sum_val, 60.0);
+
+    auto min_val = db.from(orders).min_val(orders["amount"]);
+    ASSERT_TRUE(min_val.has_value());
+    EXPECT_DOUBLE_EQ(*min_val, 10.0);
+
+    auto max_val = db.from(orders).max_val(orders["amount"]);
+    ASSERT_TRUE(max_val.has_value());
+    EXPECT_DOUBLE_EQ(*max_val, 30.0);
+
+    // avg, sum, min_val, max_val with WHERE (params not empty)
+    auto sum_filtered = db.from(orders).where(orders["user_id"] == 1).sum(orders["amount"]);
+    ASSERT_TRUE(sum_filtered.has_value());
+    EXPECT_DOUBLE_EQ(*sum_filtered, 30.0);
+
+    // Aggregate with empty column expr -> throws DbException
+    try {
+        db.from(orders).avg(expr::Expr{});
+        FAIL() << "Expected DbException";
+    } catch (const DbException& ex) {
+        EXPECT_STREQ(ex.what(), "Column name cannot be empty for AVG");
+    }
+    try {
+        db.from(orders).sum(expr::Expr{});
+        FAIL() << "Expected DbException";
+    } catch (const DbException& ex) {
+        EXPECT_STREQ(ex.what(), "Column name cannot be empty for SUM");
+    }
+    try {
+        db.from(orders).min_val(expr::Expr{});
+        FAIL() << "Expected DbException";
+    } catch (const DbException& ex) {
+        EXPECT_STREQ(ex.what(), "Column name cannot be empty for MIN");
+    }
+    try {
+        db.from(orders).max_val(expr::Expr{});
+        FAIL() << "Expected DbException";
+    } catch (const DbException& ex) {
+        EXPECT_STREQ(ex.what(), "Column name cannot be empty for MAX");
+    }
+
+    // 3. query.update(...) directly through QueryBuilder
+    // With params (lines 1036-1039)
+    size_t updated = db.from(users).where(users["id"] == 1).update({users["name"] = std::string("Alicia")});
+    EXPECT_EQ(updated, 1u);
+    auto reloaded = db.from(users).where(users["id"] == 1).first();
+    ASSERT_TRUE(reloaded.has_value());
+    EXPECT_EQ(reloaded->name, "Alicia");
+
+    // Without params (lines 1033-1035) - column assigned to column without where
+    size_t direct_upd = db.from(users).update({users["name"] = users["name"]});
+    EXPECT_EQ(direct_upd, 3u);
+
+    // 4. query.remove() directly through QueryBuilder
+    // With params (lines 1058-1061)
+    size_t removed = db.from(users).where(users["id"] == 3).remove();
+    EXPECT_EQ(removed, 1u);
+    EXPECT_EQ(db.from(users).count(), 2u);
+
+    // Without params (lines 1055-1057)
+    size_t removed_all = db.from(empty_orders).remove();
+    EXPECT_EQ(removed_all, 0u);
+
+    // 5. query.prepare() directly through QueryBuilder
+    // Without CTEs
+    auto prep_no_cte = db.from(users).where(users["id"] == param<int64_t>(0)).prepare<int64_t>();
+    auto prep_res = prep_no_cte.execute(int64_t{1});
+    ASSERT_EQ(prep_res.size(), 1u);
+    EXPECT_EQ(prep_res[0].name, "Alicia");
+
+    // With CTEs (lines 1080-1082)
+    auto cte_source = db.from(users).where(users["id"] > 0);
+    auto prep_cte = db.from(users).with_cte("user_cte", cte_source).prepare();
+    auto cte_res = prep_cte.execute();
+    EXPECT_EQ(cte_res.size(), 2u);
+
+    // 6. with_cte subquery and chaining
+    // SubqueryExpr overload (line 865)
+    auto sub = db.from(users).where(users["id"] > 0).as_subquery();
+    auto q_sub = db.from(users).with_cte("sub_cte", sub);
+    EXPECT_EQ(q_sub.to_list().size(), 2u);
+
+    // Chaining multiple CTEs
+    auto cte1 = db.from(users).where(users["id"] == 1);
+    auto cte2 = db.from(users).where(users["id"] == 2);
+    auto q_chained_cte = db.from(users).with_cte("c1", cte1).with_cte("c2", cte2);
+    EXPECT_EQ(q_chained_cte.to_list().size(), 2u);
+
+    // 7. query.exists()
+    // With params
+    EXPECT_TRUE(db.from(users).where(users["name"] == "Alicia").exists());
+    EXPECT_FALSE(db.from(users).where(users["name"] == "NonExistent").exists());
+    // Without params
+    EXPECT_TRUE(db.from(users).exists());
+    EXPECT_FALSE(db.from(empty_orders).exists());
+
+    // Zero-column table exists (lines 1102, 1118)
+    struct EmptyEntity {};
+    auto empty_col_table = table<EmptyEntity>("empty_col_table");
+    db.execute_raw("CREATE TABLE IF NOT EXISTS empty_col_table (dummy INTEGER)");
+    EXPECT_FALSE(db.from(empty_col_table).exists());
+    db.execute_raw("INSERT INTO empty_col_table VALUES (1)");
+    EXPECT_TRUE(db.from(empty_col_table).exists());
+
+    // 8. query.where chaining
+    auto chained_query = db.from(users)
+                           .where(users["id"] > 0)
+                           .where(users["name"] == "Alicia");
+    auto chained_res = chained_query.to_list();
+    ASSERT_EQ(chained_res.size(), 1u);
+    EXPECT_EQ(chained_res[0].id, 1);
+
+    // 9. query.first() on empty results -> nullopt
+    EXPECT_FALSE(db.from(empty_orders).first().has_value());
+    EXPECT_TRUE(db.from(orders).first().has_value());
+
+    // 10. query.stream with ExecutionOptions
+    std::stop_source ss;
+    ExecutionOptions opts{.query_timeout_seconds = 5, .stop_token = ss.get_token()};
+    size_t stream_count = 0;
+    for (const auto& u : db.from(users).stream(opts)) {
+        (void)u;
+        ++stream_count;
+    }
+    EXPECT_EQ(stream_count, 2u);
+
+    // 11. order_by, then_by, group_by, having
+    auto gq = db.from(orders)
+                .group_by(orders["user_id"])
+                .having(orders["user_id"] > 0)
+                .order_by(orders["user_id"])
+                .order_by_desc(orders["user_id"])
+                .then_by(orders["amount"])
+                .then_by_desc(orders["id"])
+                .to_list();
+    EXPECT_FALSE(gq.empty());
+
+    // Multiple group_by columns
+    auto gq2 = db.from(orders)
+                 .group_by(orders["user_id"], orders["amount"])
+                 .to_list();
+    EXPECT_FALSE(gq2.empty());
+
+    // 12. as_subquery variants and subquery expressions
+    auto sub_coldef = db.from(users).as_subquery(column("id", &QueryBuilderUser::id));
+    EXPECT_EQ(sub_coldef.select_columns.size(), 1u);
+    auto sub_handle = db.from(users).as_subquery(users["id"]);
+    EXPECT_EQ(sub_handle.select_columns.size(), 1u);
+    expr::Expr sub_conv = db.from(users);
+    EXPECT_TRUE(sub_conv.node.index() != 0);
+
+    auto ex_expr = cpplinq::exists(db.from(users).where(users["id"] == 1));
+    auto not_ex_expr = cpplinq::not_exists(db.from(users).where(users["id"] == 1));
+    EXPECT_TRUE(ex_expr.node.index() != 0);
+    EXPECT_TRUE(not_ex_expr.node.index() != 0);
+
+    // 13. SetOpQueryBuilder chaining: union_with, union_all, intersect, except_from (lines 1173-1227)
+    auto q_base = db.from(users);
+    auto q_u = db.from(users);
+    auto q_all = db.from(users);
+    auto q_int = db.from(users);
+    auto q_exc = db.from(users);
+    auto combined_set_ops = q_base.union_with(q_u)
+                                  .union_all(q_all)
+                                  .intersect(q_int)
+                                  .except_from(q_exc);
+    EXPECT_GE(combined_set_ops.count(), 0u);
+    EXPECT_GE(combined_set_ops.to_list().size(), 0u);
+}
+
+TEST(QueryBuilderCoverageTest, PreparedQueryAndCommandCoverage) {
+    DbContext<sqlite> db(":memory:");
+    auto users = query_builder_users_table();
+    db.ensure_table(users);
+    db.insert(users, QueryBuilderUser{1, "Alice"});
+    db.insert(users, QueryBuilderUser{2, "Bob"});
+
+    // 1. PreparedQuery: set_timeout, set_stop_token, cancel
+    auto prep = db.from(users).where(users["id"] == param<int64_t>(0)).prepare<int64_t>();
+    prep.statement().set_timeout(10);
+    std::stop_source ss;
+    prep.statement().set_stop_token(ss.get_token());
+    prep.statement().cancel();
+
+    // 2. Repeated execution with different parameters
+    auto res1 = prep.execute(int64_t{1});
+    ASSERT_EQ(res1.size(), 1u);
+    EXPECT_EQ(res1[0].name, "Alice");
+
+    auto res2 = prep.execute(int64_t{2});
+    ASSERT_EQ(res2.size(), 1u);
+    EXPECT_EQ(res2[0].name, "Bob");
+
+    auto res3 = prep.to_list(int64_t{1});
+    ASSERT_EQ(res3.size(), 1u);
+    EXPECT_EQ(res3[0].name, "Alice");
+
+    // 3. execute_scalar, execute_query, execute_non_query
+    auto scalar_stmt = db.connection().prepare("SELECT COUNT(*) FROM users");
+    auto scalar_reader = scalar_stmt->execute_query();
+    ASSERT_TRUE(scalar_reader && scalar_reader->next());
+    int64_t count_scalar = scalar_reader->get_int64(0);
+    EXPECT_EQ(count_scalar, 2);
+
+    auto update_stmt = db.connection().prepare("UPDATE users SET name = 'Bob2' WHERE id = 2");
+    size_t affected = update_stmt->execute_non_query();
+    EXPECT_EQ(affected, 1u);
+
+    // 4. PreparedQuery::first()
+    auto first_found = prep.first(int64_t{1});
+    ASSERT_TRUE(first_found.has_value());
+    EXPECT_EQ(first_found->name, "Alice");
+
+    auto first_not_found = prep.first(int64_t{999});
+    EXPECT_FALSE(first_not_found.has_value());
+
+    // 5. PreparedQuery::stream and stream_with_options
+    size_t s_count = 0;
+    for (const auto& u : prep.stream(int64_t{1})) {
+        EXPECT_EQ(u.name, "Alice");
+        ++s_count;
+    }
+    EXPECT_EQ(s_count, 1u);
+
+    size_t s_opts_count = 0;
+    for (const auto& u : prep.stream_with_options(
+             ExecutionOptions{.query_timeout_seconds = 5, .stop_token = ss.get_token()},
+             int64_t{1})) {
+        EXPECT_EQ(u.name, "Alice");
+        ++s_opts_count;
+    }
+    EXPECT_EQ(s_opts_count, 1u);
+
+    // 6. PreparedQuery error handling: null / moved statement
+    auto prep_moved = std::move(prep);
+    EXPECT_THROW(prep.execute(int64_t{1}), DbException);
+
+    // 7. PreparedQuery: missing argument for dynamic parameter slot
+    std::vector<ParameterSlot> slots_bad = {
+        ParameterSlot(5)
+    };
+    PreparedQuery<QueryBuilderUser, decltype(users.columns)> bad_prep(
+        db.connection().prepare("SELECT id, name FROM users WHERE id = ?"),
+        users.columns,
+        slots_bad
+    );
+    EXPECT_THROW(bad_prep.execute(), DbException);
+
+    // 8. PreparedQuery: static parameter slot
+    std::vector<ParameterSlot> slots_static = {
+        ParameterSlot(BoundValue{int64_t{1}})
+    };
+    PreparedQuery<QueryBuilderUser, decltype(users.columns)> static_prep(
+        db.connection().prepare("SELECT id, name FROM users WHERE id = ?"),
+        users.columns,
+        slots_static
+    );
+    auto static_res = static_prep.execute();
+    ASSERT_EQ(static_res.size(), 1u);
+    EXPECT_EQ(static_res[0].name, "Alice");
+
+    // 9. PreparedCommand: update & remove with execution & repeated execution
+    auto cmd_upd = db.from(users).where(users["id"] == param<int64_t>(0))
+                     .prepare_update<int64_t>({users["name"] = std::string("BobUpdated")});
+    cmd_upd.statement().set_timeout(5);
+    size_t upd_cnt = cmd_upd.execute(int64_t{2});
+    EXPECT_EQ(upd_cnt, 1u);
+
+    // Repeated execution
+    size_t upd_cnt2 = cmd_upd.execute(int64_t{2});
+    EXPECT_EQ(upd_cnt2, 1u);
+
+    // 10. PreparedCommand: static slots
+    auto cmd_del_static = db.from(users).where(users["id"] == 999).prepare_remove();
+    EXPECT_EQ(cmd_del_static.execute(), 0u);
+
+    // 11. PreparedCommand error handling: moved statement & missing dynamic arg
+    auto cmd_moved = std::move(cmd_upd);
+    EXPECT_THROW(cmd_upd.execute(int64_t{1}), DbException);
+
+    std::vector<ParameterSlot> cmd_slots_bad = {
+        ParameterSlot(5)
+    };
+    PreparedCommand<> bad_cmd(
+        db.connection().prepare("DELETE FROM users WHERE id = ?"),
+        cmd_slots_bad
+    );
+    EXPECT_THROW(bad_cmd.execute(), DbException);
+}
+#endif
 

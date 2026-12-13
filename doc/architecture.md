@@ -15,8 +15,8 @@
                                │
 ┌──────────────────────────────▼──────────────────────────────┐
 │             QueryBuilder & SetOp / Joined Builder           │
-│   .where(...) .order_by(...) .join(...).on(...)              │
-│              .with_cte() on QueryBuilder                    │
+│   .where(...) .order_by(...) .with_cte()                    │
+│   .join(...).on(...)  (joined builders have no with_cte)    │
 └──────────────────────────────┬──────────────────────────────┘
                                │
 ┌──────────────────────────────▼──────────────────────────────┐
@@ -25,9 +25,9 @@
 └──────────────────────────────┬──────────────────────────────┘
                                │
 ┌──────────────────────────────▼──────────────────────────────┐
-│                        SQL Dialects                         │
-│  SQLite, PostgreSQL, MySQL/MariaDB, SQL Server, Oracle,      │
-│  Informix                                                   │
+│ SQLite · PostgreSQL · MSSQL · MySQL/MariaDB · Oracle ·      │
+│ Informix                                                     │
+│                    Dialect Layer                             │
 └──────────────────────────────┬──────────────────────────────┘
                                │
 ┌──────────────────────────────▼──────────────────────────────┐
@@ -37,7 +37,7 @@
                                │
 ┌──────────────────────────────▼──────────────────────────────┐
 │                       RowMapper                             │
-│              Positional mapping via member pointers         │
+│          Positional field mapping via member pointers        │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -46,17 +46,15 @@
 ## 1. Core Layers
 
 ### 1.1 Compile-Time Schema Mapping
-- **`ColumnDef<Entity, FieldType>`** holds a member pointer and the flags set by constraint tags such as `primary_key` and `not_null`.
-- **`TableDef<Entity, ColumnDefs...>`** stores the table name and a tuple of columns. Table and column names are borrowed string views. `table["col_name"]` builds a column reference from the supplied name without validating it against the tuple.
-- **`SqlType` and type traits** map C++ field types to the library's SQL types. The dialect determines the SQL spelling for each type.
+- **`ColumnDef<Entity, FieldType>`**: Holds a member pointer (`&User::id`) and four boolean flags (`is_primary_key`, `is_auto_increment`, `is_not_null`, `is_unique`) set by the `primary_key`, `auto_increment`, `not_null`, and `unique_col` factory tags.
+- **`TableDef<Entity, ColumnDefs...>`**: Encapsulates a non-owning table name and a compile-time `std::tuple` of columns; column names are also non-owning `std::string_view`s. `table["col_name"]` builds a `ColumnHandle` from the supplied strings; it performs no schema lookup or validation of the name.
+- **`SqlType` & Type Traits**: Maps C++ fundamental types and `std::optional<T>` to database types with zero runtime overhead.
 
 ### 1.2 Expression Tree AST Engine
-The overloaded C++ operators build an `ExprNode` variant. `Expr::node` is public and mutable, and composite nodes can share child nodes through `std::shared_ptr`.
-
-The variant includes the following node types.
-
+Instead of building SQL strings directly, C++ operators (`==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`, `!`) build an `ExprNode` variant. The tree is treated as immutable by convention but is not enforced: `Expr::node` is public and assignable, and composite nodes hold mutable `std::shared_ptr` targets.
+Nodes include:
 - Column references (`ColumnRef`)
-- Literals (`Literal`, holding a `SqlValue`) and reusable parameters (`ParamPlaceholder`)
+- Literals (`Literal`, holding a `SqlValue`) and prepared-statement placeholders (`ParamPlaceholder`)
 - Binary comparisons and logical gates (`BinaryExpr`, `LogicExpr`)
 - Unary predicates (`UnaryExpr` with `UnaryOp::Not`, `IsNull`, or `IsNotNull`)
 - Pattern matching (`LikeExpr`)
@@ -69,14 +67,14 @@ The variant includes the following node types.
 
 ### 1.3 Dialect Abstraction & SQL Generator
 - **`ISqlDialect`**: Encapsulates database-specific syntax differences:
-  - Identifier quoting (`"table"` for SQLite/Postgres vs `[table]` for MSSQL vs `` `table` `` for MySQL)
-  - Parameter placeholders. All built-in dialects emit `?`. The native PostgreSQL prepared-statement driver converts them to `$1`, `$2`, and so on.
-  - Auto-increment identity generation (`AUTOINCREMENT`, `SERIAL`, `IDENTITY(1,1)`, `AUTO_INCREMENT`)
-  - Generated key retrieval (`RETURNING` on SQLite and PostgreSQL, `OUTPUT INSERTED` on SQL Server, and a separate `LAST_INSERT_ID()` query on MySQL)
-  - Pagination (`LIMIT...OFFSET` vs `OFFSET...FETCH NEXT`)
-  - Upsert syntax (`INSERT ON CONFLICT DO UPDATE` vs `MERGE INTO` vs `ON DUPLICATE KEY UPDATE`)
-  - Date & time functions (`strftime`, `EXTRACT`, `DATEADD`, `DATE_ADD`)
-- **`SqlGenerator`** walks the expression AST using `std::visit` and produces SQL with a separate vector of bound values. Raw SQL fragments such as `JoinClause::join_type` must come from trusted code.
+  - Identifier quoting (`"table"` for SQLite, PostgreSQL, Oracle, and Informix; `[table]` for MSSQL; and `` `table` `` for MySQL)
+  - Parameter placeholders: every dialect generator emits `?`. The PostgreSQL driver rewrites `?` to `$n` for prepared statements; no dialect emits `@p1`.
+  - Auto-increment identity generation (`INTEGER PRIMARY KEY AUTOINCREMENT`, `BIGSERIAL PRIMARY KEY`, `INT IDENTITY(1,1) PRIMARY KEY`, `INT AUTO_INCREMENT PRIMARY KEY`, Oracle `GENERATED BY DEFAULT ON NULL AS IDENTITY`, and Informix `SERIAL PRIMARY KEY`)
+  - Primary key retrieval (`RETURNING` for SQLite and PostgreSQL, `OUTPUT INSERTED` for MSSQL, `LAST_INSERT_ID()` for MySQL, `NVL(MAX(pk), 0)` for Oracle, and `DBINFO('sqlca.sqlerrd1')` for Informix; SQLite falls back to `last_insert_rowid()` when `RETURNING` is unavailable)
+  - Pagination (`LIMIT...OFFSET`, `OFFSET...FETCH NEXT`, and Informix `SKIP n FIRST m`)
+  - Upsert syntax (`INSERT ... ON CONFLICT DO UPDATE`, `MERGE INTO` for MSSQL and Oracle, and `ON DUPLICATE KEY UPDATE`)
+  - Date & time functions (`strftime`, `EXTRACT`, `DATEADD`, `DATE_ADD`, and dialect-specific current-date/timestamp expressions)
+- **`SqlGenerator`**: Walks the expression AST using `std::visit` and produces SQL with separate bound values. Parameter values are protected by binding; identifiers are quoted, but `JoinClause::join_type` is concatenated verbatim, so generator inputs must come from trusted API construction.
 
 ### 1.4 Database Driver Abstraction
 - **`IConnection`**: Abstract connection interface managing transactions and statement preparation.
@@ -84,8 +82,15 @@ The variant includes the following node types.
 - **`IDataReader`**: Cursor-based result reader providing type-safe column extraction (`get_string`, `get_int64`, `get_double`, `is_null`, etc.).
 
 ### 1.5 Row Mapper
-- **`RowMapper<Entity, ColumnDefs...>`** assigns cursor columns by position through member pointers. Each field read uses the driver reader interface. Owning fields such as strings and blobs can copy or allocate.
-- **Join builders** assemble pairs or tuples from per-entity mappers. Left joins use an optional entity for each nullable side.
+- **`RowMapper<Entity, ColumnDefs...>`**: Uses C++20 template meta-programming and `std::index_sequence` to assign cursor columns to user struct fields by member pointer. Mapping is positional, calls virtual `IDataReader` accessors per column, and copies string and blob values into the entity (a `std::string_view` field instead borrows the driver's buffer).
+- **Tuple & Optional Mapping**: Join builders, not `RowMapper`, assemble `std::pair<E1, E2>`, `std::pair<E1, std::optional<E2>>`, and `std::tuple<E1, E2, E3>` results; left-joined entities are wrapped in `std::optional`.
 
 ### 1.6 Thread-Safe Connection Pool
-- **`ConnectionPool<Backend>`** leases connections through `PooledConnection`. Both synchronous and coroutine acquisition support a wait timeout. The pool checks `is_open()` when a lease is returned and discards closed connections. See the [pooling guide](connection_pool.md) and [asynchronous operations](async_operations.md).
+- **`ConnectionPool<Backend>`**: Manages a thread-safe pool with RAII leasing (`PooledConnection`) and acquisition timeouts. Released connections are checked with `is_open()` and discarded if closed, but idle connections are not revalidated when acquired, and `min_connections` is filled only during initialization. There is no background reaper or minimum-size replenishment.
+
+### 1.7 Pool-Scoped Asynchronous Dispatch
+Asynchronous work is layered above the existing blocking driver interfaces. `ConnectionPool<Backend>::submit()` places a callback on a bounded, lazily started worker executor. Each worker acquires one exclusive `PooledConnection`, constructs a local `DbContext`, and runs the callback using the unchanged synchronous query, batch, and transaction APIs.
+
+The [coroutine API](asynchronous_operations.md#c20-coroutines) schedules individual operations on an `IAsyncExecutor`. Both APIs use the same connection pool state, capacity limits, and shutdown flag.
+
+The callback result is delivered through `std::future<T>`. A lease remains valid only for the duration of the callback, so connection-bound objects and lazy streams must not be returned from it. Queued work is rejected when the bounded queue is full. A stop token is checked when a worker dequeues a job and again immediately before the callback is invoked; a queued job is not removed early, and callbacks that have started are allowed to finish. This design supports all current blocking drivers without adding backend-specific asynchronous interfaces.

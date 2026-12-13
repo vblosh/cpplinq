@@ -319,6 +319,8 @@ struct AssignExpr {
         : column(std::move(col)), value(std::move(val)) {}
 };
 
+class ColumnHandle;
+
 // Expression wrapper class
 class Expr {
 public:
@@ -327,6 +329,8 @@ public:
     Expr() : node(Literal{SqlValue{std::monostate{}}}) {}
     Expr(ExprNode n) : node(std::move(n)) {}
     Expr(ColumnRef ref) : node(std::move(ref)) {}
+    Expr(const ColumnHandle& handle);
+    Expr(ColumnHandle&& handle);
     Expr(Literal lit) : node(std::move(lit)) {}
     Expr(ParamPlaceholder param) : node(std::move(param)) {}
 
@@ -337,7 +341,7 @@ public:
     Expr(uint64_t val) : node(Literal{SqlValue(val)}) {}
     Expr(double val) : node(Literal{SqlValue(val)}) {}
     Expr(float val) : node(Literal{SqlValue(static_cast<double>(val))}) {}
-    Expr(const char* val) : node(Literal{SqlValue(std::string(val))}) {}
+    Expr(const char* val) : node(Literal{SqlValue(std::string(val ? val : ""))}) {}
     Expr(std::string val) : node(Literal{SqlValue(std::move(val))}) {}
     Expr(std::string_view val) : node(Literal{SqlValue(std::string(val))}) {}
     Expr(const wchar_t* val) : node(Literal{SqlValue(std::wstring(val ? val : L""))}) {}
@@ -505,9 +509,9 @@ public:
     ColumnHandle(std::string col)
         : ref(std::move(col)) {}
 
-    // Implicit conversion to Expr
-    operator Expr() const {
-        return Expr(ref);
+
+    operator std::string() const {
+        return ref.column_name;
     }
 
     // Template operator= for UPDATE SET clauses
@@ -517,7 +521,7 @@ public:
     }
 
     AssignExpr operator=(const ColumnHandle& other) const {
-        return AssignExpr{ref, Expr(other).node};
+        return AssignExpr{ref, other.ref};
     }
 
     AssignExpr operator=(const Expr& other) const {
@@ -632,6 +636,9 @@ public:
         return Expr(ref).desc();
     }
 };
+
+inline Expr::Expr(const ColumnHandle& handle) : node(handle.ref) {}
+inline Expr::Expr(ColumnHandle&& handle) : node(std::move(handle.ref)) {}
 
 // Comparison operators (==, !=, <, <=, >, >=)
 inline Expr operator==(const Expr& lhs, const Expr& rhs) {

@@ -1,10 +1,116 @@
-# Asynchronous Operations Guide
+# Asynchronous Operations
 
-This document details the asynchronous architecture, C++20 coroutine engine, thread pool scheduling, connection pool acquisition, chunked streaming, and interoperability bridges in **`cpplinq`**.
+Use [pool submission](#pool-submission) to run a synchronous callback with an exclusive connection. Use [C++20 coroutines](#c20-coroutines) to await individual operations, stream rows, or hold a lease across multiple operations. Both APIs share the same pool capacity and use blocking drivers.
 
----
+## Pool submission
 
-## 1. Architecture Overview
+`cpplinq` provides pool-scoped asynchronous submission for applications that need to keep their calling thread responsive while reusing the existing blocking driver APIs. The pool and executor are backend-generic and work with SQLite, native PostgreSQL (libpq), native MySQL/MariaDB, and the ODBC-backed SQL Server, Oracle, and Informix drivers. `ConnectionPool<Backend>::submit()` returns a standard `std::future` and runs the complete callback on a bounded worker executor.
+
+### Basic Usage
+
+```cpp
+PoolConfig config;
+config.min_connections = 2;
+config.max_connections = 8;
+config.async_worker_count = 4;
+config.async_queue_capacity = 32;
+
+auto pool = make_pool<sqlite>("app.db", config);
+
+{
+    auto connection = pool->acquire();
+    auto db = connection.get_context();
+    db.ensure_table(users_table);
+}
+
+auto users_future = pool->submit([](auto& db) {
+    return db.from(users_table)
+        .where(users_table["active"] == true)
+        .order_by(users_table["name"])
+        .to_list();
+});
+
+auto users = users_future.get();
+```
+
+The callback receives a `DbContext<Backend>&` backed by one exclusive pooled connection. It can use the existing synchronous query, materialization, write, batch, and transaction APIs.
+
+### Configuration
+
+`PoolConfig` includes two asynchronous settings:
+
+| Option | Default | Behavior |
+|---|---:|---|
+| `async_worker_count` | `0` | `0` uses `max_connections`; explicit values are clamped to the connection limit. |
+| `async_queue_capacity` | `64` | Maximum number of jobs waiting for a worker. Values below `1` are normalized to `1`. |
+
+Workers are created lazily when the first submission is accepted. Worker count is capped by `max_connections`; each running callback needs an exclusive connection lease. The queue is bounded to prevent an overloaded caller from accumulating unbounded memory.
+
+### Results and Errors
+
+The result type is deduced from invoking the callback with `DbContext<Backend>&`:
+
+```cpp
+auto count_future = pool->submit([](auto& db) {
+    return db.from(users_table).count();
+});
+
+try {
+    std::size_t count = count_future.get();
+} catch (const DbException& error) {
+    // Pool acquisition, driver, and callback errors arrive through get().
+}
+```
+
+`void` callbacks and move-only result values are supported. Callbacks returning references are rejected at compile time. Return materialized values, counts, IDs, or affected-row totals rather than objects tied to the connection.
+
+### Backpressure
+
+Submission never waits for queue capacity. When the queue is full, `submit()` returns an already-ready exceptional future. Calling `get()` on that future throws `DbException`. A submission made after shutdown behaves the same way with a pool-closed error.
+
+### Queued Cancellation
+
+Pass a `std::stop_token` to request cancellation before a queued callback starts. The token is checked before connection acquisition and again immediately before callback invocation. This is a best-effort race: if a worker has already passed both checks, the callback runs to completion and `get()` returns its normal result.
+
+```cpp
+std::stop_source stop_source;
+auto future = pool->submit(stop_source.get_token(), [](auto& db) {
+    return db.from(users_table).count();
+});
+
+stop_source.request_stop();
+
+try {
+    future.get();
+} catch (const OperationCancelled&) {
+    // A cancellation check observed the token before the callback was invoked.
+}
+```
+
+Cancellation is checked before connection acquisition and immediately before callback invocation, so `OperationCancelled` is produced only when one of those checks observes the token. Cancellation after the final check does not stop a callback that has already started. Existing `ExecutionOptions` and stream-level cancellation can still be used inside a callback when the operation itself needs driver cancellation.
+
+### Lifetime and Transactions
+
+The callback owns the connection lease for its whole duration. A synchronous transaction is valid when it begins, commits, or rolls back inside the same callback:
+
+```cpp
+auto future = pool->submit([](auto& db) {
+    Transaction transaction(db.connection());
+    db.insert(users_table, User{});
+    transaction.commit();
+});
+future.get();
+```
+
+Do not return `DbContext`, `QueryBuilder`, `PreparedQuery`, `PreparedCommand`, `RowStream`, `EntityStream`, references, or raw pointers to connection-owned state. The lease is released when the callback returns. Transaction sessions spanning multiple submitted callbacks are not provided by this API.
+
+### Shutdown
+
+`pool->close()` stops accepting submissions, cancels queued jobs with `OperationCancelled`, and closes idle connections. When called from another thread, it joins the workers, so it waits for already-running callbacks to finish. When called from inside a callback on that same pool, the current worker is detached instead of joined; `close()` returns without waiting for that callback. A callback that calls `close()` on its own pool is therefore supported, but it cannot wait for itself to finish. Outstanding futures remain the source of their callback result or shutdown exception.
+
+Do not call `submit()` from a running callback while another thread is closing the same pool. `close()` holds the submission mutex while joining workers, so that sequence can deadlock.
+
+## C++20 coroutines
 
 `cpplinq` wraps synchronous driver calls in C++20 coroutines (`Task<T>`). Query and CRUD coroutines schedule database work on an `IAsyncExecutor`. A driver call can block the thread that executes it.
 
@@ -31,13 +137,13 @@ This document details the asynchronous architecture, C++20 coroutine engine, thr
                               └───────────────────────────┘
 ```
 
-The default executor uses a worker pool with a queue of 1,024 jobs. Pass a different capacity as the second argument to `DefaultThreadPool(thread_count, capacity)`. A full queue rejects new work with `DbException`. Context operations use the context executor, query builders accept a per-call executor, and prepared queries use the default executor.
+Coroutine operations use a separate executor from `submit()`. The pool settings `async_worker_count` and `async_queue_capacity` apply only to `submit()`. The default coroutine executor uses a worker pool with a queue of 1,024 jobs. Pass a different capacity as the second argument to `DefaultThreadPool(thread_count, capacity)`. A full queue rejects new work with `DbException`. Context operations use the context executor, query builders accept a per-call executor, and prepared queries use the default executor.
 
 Tasks start when awaited or consumed through `.get()` or `.to_future()`. A query task copies its builder. CRUD tasks own their argument values, and raw SQL tasks copy the SQL text. Keep the context, prepared statements, leases, and any storage referenced by views or pointers alive through completion. Keep a stream alive while awaiting its methods. Use separate connections for concurrent operations.
 
 ---
 
-## 2. Asynchronous Queries with `QueryBuilder`
+### Asynchronous Queries with `QueryBuilder`
 
 Query materialization, scalar aggregates, existence checks, updates, and deletes have coroutine methods returning `Task<T>`.
 
@@ -92,7 +198,7 @@ Task<void> run_queries(DbContext<sqlite>& db) {
 
 ---
 
-## 3. Multi-Table Joins & Set Operations Async
+### Multi-Table Joins & Set Operations Async
 
 Joins (`join`, `left_join`, 3-way joins) and set operations (`union_with`, `intersect`, `except_from`) fully support `to_list_async()`, `first_async()`, and `count_async()`.
 
@@ -123,7 +229,7 @@ Task<void> run_joins(DbContext<sqlite>& db) {
 
 ---
 
-## 4. `DbContext` Asynchronous CRUD & DDL
+### `DbContext` Asynchronous CRUD & DDL
 
 `DbContext` provides async operations for entity insertion, bulk modifications, and schema management:
 
@@ -159,7 +265,7 @@ Task<void> populate(DbContext<sqlite>& db) {
 
 ---
 
-## 5. Reusable Prepared Queries Async
+### Reusable Prepared Queries Async
 
 Compiled queries (`PreparedQuery`) and modification commands (`PreparedCommand`) support asynchronous execution with typed parameter binding:
 
@@ -188,11 +294,11 @@ Task<void> run_prepared(DbContext<sqlite>& db) {
 
 ---
 
-## 6. Asynchronous Connection Pool Acquisition
+### Asynchronous Connection Pool Acquisition
 
 `acquire_async()` schedules acquisition on the selected executor. Waiting for capacity occupies a worker, and opening a connection happens outside the pool lock. If work holding a lease needs the same executor to finish, reserve enough workers for that work or use a separate executor for acquisition.
 
-The wait for capacity uses `PoolConfig::acquire_timeout` unless `ExecutionOptions::query_timeout_seconds` overrides it. Time in the executor queue and driver connection setup are separate. A stop request interrupts the capacity wait with `OperationCancelled`. Timeout and pool closure raise `DbException`.
+Keep the pool alive until acquisition completes. Closing or destroying the pool stops new acquisitions. The wait for capacity uses `PoolConfig::acquire_timeout` unless `ExecutionOptions::query_timeout_seconds` overrides it. Time in the executor queue and driver connection setup are separate. A stop request interrupts the capacity wait with `OperationCancelled`. Timeout and pool closure raise `DbException`.
 
 ```cpp
 Task<void> handle_request(std::shared_ptr<ConnectionPool<sqlite>> pool) {
@@ -204,7 +310,7 @@ Task<void> handle_request(std::shared_ptr<ConnectionPool<sqlite>> pool) {
 } // The lease returns to the pool on scope exit.
 ```
 
-### Context Scope Helper
+#### Context Scope Helper
 
 `with_context_async()` waits for a lease and invokes an ordinary synchronous callback within that lease. Return materialized data from the callback. A returned reader, stream, or query can outlive the connection lease it depends on.
 
@@ -220,7 +326,7 @@ Task<std::optional<User>> run_pooled(std::shared_ptr<ConnectionPool<sqlite>> poo
 
 ---
 
-## 7. Chunked Streaming with `stream_async()`
+### Chunked Streaming with `stream_async()`
 
 Query-builder `stream_async()` returns an `AsyncEntityStream`, and `IConnection::stream_async()` returns an `AsyncRowStream`. The first awaited `next()` prepares and executes the query on the executor. Each refill reads up to 64 rows. Opening errors surface on the first read.
 
@@ -243,7 +349,7 @@ Task<void> process_large_dataset(DbContext<sqlite>& db) {
 
 ---
 
-## 8. Cooperative Cancellation & Timeouts
+### Cooperative Cancellation & Timeouts
 
 Query-builder operations check cancellation before execution and forward supplied timeouts and stop tokens to prepared statements. Streams also check cancellation before returning buffered rows. Driver support determines whether an active call can be interrupted. SQLite applies the timeout to lock contention. SQLite, PostgreSQL, and MySQL use connection settings that can persist for subsequent operations on the same connection.
 
@@ -262,11 +368,11 @@ Task<void> cancellable_query(DbContext<sqlite>& db, std::stop_token stop_token) 
 
 ---
 
-## 9. Non-Coroutine Interoperability
+### Non-Coroutine Interoperability
 
 For synchronous threads or integration with existing thread pools:
 
-### 1. Synchronous `.get()` / `run_blocking()`:
+#### Blocking with `.get()` or `run_blocking()`
 ```cpp
 // Run coroutine and block calling thread until completion
 auto query = db.from(users_table);
@@ -279,7 +385,7 @@ run_blocking([&]() -> Task<void> {
 }());
 ```
 
-### 2. Standard `std::future<T>` Bridge:
+#### Returning a `std::future<T>`
 ```cpp
 auto query = db.from(users_table);
 Task<ChunkedList<User, 64>> task = query.to_list_async();
@@ -291,7 +397,7 @@ auto result = fut.get();
 
 ---
 
-## 10. Custom Executors
+### Custom Executors
 
 Implement `IAsyncExecutor` to route database tasks through custom thread pools, Boost.ASIO `io_context`, libuv, or event loops:
 

@@ -390,6 +390,26 @@ TEST(AsyncOperationsTest, ConnectionPoolAsyncAcquire) {
     EXPECT_EQ(pool->active_count(), 0u);
 }
 
+TEST(AsyncOperationsTest, CoroutineAndFutureShareLeaseAndShutdown) {
+    auto pool = make_pool<sqlite>(":memory:", PoolConfig{1, 1});
+    auto lease = pool->acquire_async().get();
+    lease.get_context().ensure_table(async_users_table);
+    auto insert = pool->submit([](auto& db) {
+        return db.insert(async_users_table, AsyncUser{0, "Shared", 24, 1.0});
+    });
+    EXPECT_EQ(insert.wait_for(std::chrono::milliseconds(25)), std::future_status::timeout);
+    lease = {};
+    EXPECT_GT(insert.get(), 0);
+    EXPECT_EQ(pool->with_context_async([](auto& db) {
+        return db.from(async_users_table).count();
+    }).get(), 1u);
+
+    auto pending = pool->acquire_async();
+    pool->close();
+    EXPECT_THROW(pending.get(), DbException);
+    EXPECT_THROW(pool->submit([](auto&) {}).get(), DbException);
+}
+
 TEST(AsyncOperationsTest, PoolTimeoutCancellationAndClose) {
     using namespace std::chrono_literals;
     auto pool = make_pool<sqlite>(":memory:", PoolConfig{1, 1, 50ms});
