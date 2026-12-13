@@ -39,18 +39,8 @@ AsyncRowStream IConnection::stream_async(
     ExecutionOptions options,
     std::shared_ptr<IAsyncExecutor> executor
 ) {
-    auto stmt = prepare(sql);
-    if (options.query_timeout_seconds.has_value()) {
-        stmt->set_timeout(*options.query_timeout_seconds);
-    }
-    if (options.stop_token.has_value()) {
-        stmt->set_stop_token(*options.stop_token);
-    }
-    for (size_t i = 0; i < params.size(); ++i) {
-        stmt->bind(static_cast<int>(i), params[i]);
-    }
-    auto reader = stmt->execute_query();
-    return AsyncRowStream(std::move(stmt), std::move(reader), std::move(options), std::move(executor));
+    return AsyncRowStream(detail::PendingStream{*this, std::string(sql), params},
+                          std::move(options), std::move(executor));
 }
 
 size_t IConnection::insert_many_batch(

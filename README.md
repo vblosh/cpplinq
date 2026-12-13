@@ -16,7 +16,7 @@
 - 🔍 **Subqueries & Predicates**: `EXISTS`, `NOT EXISTS`, `IN (subquery)`, `LIKE`, `BETWEEN`, `IN (list)`, and scalar subqueries.
 - 🔄 **Cross-Dialect UPSERT & Bulk Operations** include `upsert`, `upsert_many`, `insert_many`, `update_many`, and `delete_many`. Batch paths depend on the driver.
 - 🔀 **SQL Set Operations**: `union_with` (`UNION`), `union_all` (`UNION ALL`), `intersect` (`INTERSECT`), and `except_from` (`EXCEPT`).
-- 🏊 **Thread-Safe Connection Pool** provides RAII leases, synchronous wait timeouts, and coroutine acquisition through `acquire_async()`.
+- 🏊 **Thread-Safe Connection Pool** provides RAII leases, timed acquisition, and cancellable coroutine waits through `acquire_async()`.
 - 📊 **Full Aggregations & Grouping**: `count()`, `count_distinct()`, `sum()`, `avg()`, `min_val()`, `max_val()`, `group_by()`, and `having()`.
 - 💾 **Multi-Database Support**:
   - **SQLite** (built-in amalgamation, in-memory & file databases)

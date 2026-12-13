@@ -494,6 +494,7 @@ OdbcPreparedStatement::OdbcPreparedStatement(SQLHDBC hdbc, std::string_view sql)
 }
 
 OdbcPreparedStatement::~OdbcPreparedStatement() {
+    stop_cb_.reset();
     if (hstmt_ != SQL_NULL_HSTMT) {
         SQLFreeStmt(hstmt_, SQL_RESET_PARAMS);
         SQLFreeStmt(hstmt_, SQL_CLOSE);
@@ -535,6 +536,7 @@ void OdbcPreparedStatement::set_timeout(uint32_t seconds) {
 }
 
 void OdbcPreparedStatement::set_stop_token(std::stop_token token) {
+    stop_cb_.reset();
     stop_token_ = token;
     if (token.stop_possible() && hstmt_ != SQL_NULL_HSTMT) {
         stop_cb_.emplace(token, [this]() {

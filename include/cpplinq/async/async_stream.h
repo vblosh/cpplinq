@@ -13,51 +13,79 @@
 
 namespace cpplinq {
 
-class AsyncRowStream {
+namespace detail {
+
+// Own the SQL and bindings until the first chunk is requested on a worker.
+struct PendingStream {
+    IConnection& connection;
+    std::string sql;
+    std::vector<BoundValue> params;
+};
+
+class StreamSource {
+protected:
+    StreamSource(std::unique_ptr<IPreparedStatement> stmt, std::unique_ptr<IDataReader> reader,
+                 ExecutionOptions options, std::shared_ptr<IAsyncExecutor> executor)
+        : stmt_(std::move(stmt)), reader_(std::move(reader)), options_(std::move(options)),
+          executor_(executor ? std::move(executor) : get_default_executor()) {}
+
+    StreamSource(PendingStream pending, ExecutionOptions options, std::shared_ptr<IAsyncExecutor> executor)
+        : StreamSource(nullptr, nullptr, std::move(options), std::move(executor)) {
+        pending_.emplace(std::move(pending));
+    }
+
+    void check_cancelled() const {
+        if (options_.stop_token && options_.stop_token->stop_requested())
+            throw OperationCancelled("Async stream cancelled");
+    }
+
+    void open() {
+        check_cancelled();
+        if (!pending_) return;
+        auto pending = std::move(*pending_);
+        pending_.reset();
+        stmt_ = pending.connection.prepare(pending.sql);
+        if (options_.query_timeout_seconds) stmt_->set_timeout(*options_.query_timeout_seconds);
+        if (options_.stop_token) stmt_->set_stop_token(*options_.stop_token);
+        for (size_t i = 0; i < pending.params.size(); ++i)
+            stmt_->bind(static_cast<int>(i), pending.params[i]);
+        check_cancelled();
+        reader_ = stmt_->execute_query();
+    }
+
+    std::unique_ptr<IPreparedStatement> stmt_;
+    std::unique_ptr<IDataReader> reader_;
+    ExecutionOptions options_;
+    std::shared_ptr<IAsyncExecutor> executor_;
+
+private:
+    std::optional<PendingStream> pending_;
+};
+
+} // namespace detail
+
+class AsyncRowStream : private detail::StreamSource {
 public:
     AsyncRowStream(
         std::unique_ptr<IPreparedStatement> stmt,
         std::unique_ptr<IDataReader> reader,
         ExecutionOptions options = {},
         std::shared_ptr<IAsyncExecutor> executor = nullptr
-    ) : stmt_(std::move(stmt))
-      , reader_(std::move(reader))
-      , options_(std::move(options))
-      , executor_(executor ? std::move(executor) : get_default_executor())
-    {
+    ) : StreamSource(std::move(stmt), std::move(reader), std::move(options), std::move(executor)) {
         chunk_buffer_.reserve(64);
-        if (options_.stop_token.has_value() && options_.stop_token->stop_possible() && stmt_) {
-            stop_cb_.emplace(*options_.stop_token, [stmt = stmt_.get()]() {
-                try { stmt->cancel(); } catch (...) {}
-            });
-        }
     }
 
-    AsyncRowStream(const AsyncRowStream&) = delete;
-    AsyncRowStream& operator=(const AsyncRowStream&) = delete;
-
-    AsyncRowStream(AsyncRowStream&& other) noexcept
-        : stmt_(std::move(other.stmt_))
-        , reader_(std::move(other.reader_))
-        , options_(std::move(other.options_))
-        , executor_(std::move(other.executor_))
-        , chunk_buffer_(std::move(other.chunk_buffer_))
-        , chunk_index_(other.chunk_index_)
-        , is_eof_(other.is_eof_)
-        , started_(other.started_)
-    {
-        if (options_.stop_token.has_value() && options_.stop_token->stop_possible() && stmt_) {
-            stop_cb_.emplace(*options_.stop_token, [stmt = stmt_.get()]() {
-                try { stmt->cancel(); } catch (...) {}
-            });
-        }
+    AsyncRowStream(detail::PendingStream pending, ExecutionOptions options,
+                     std::shared_ptr<IAsyncExecutor> executor)
+        : StreamSource(std::move(pending), std::move(options), std::move(executor)) {
+        chunk_buffer_.reserve(64);
     }
 
-    AsyncRowStream& operator=(AsyncRowStream&& other) noexcept = delete;
-
-    ~AsyncRowStream() = default;
+    AsyncRowStream(AsyncRowStream&&) = default;
+    AsyncRowStream& operator=(AsyncRowStream&&) = delete;
 
     Task<bool> next() {
+        check_cancelled();
         if (!started_) {
             started_ = true;
         } else if (chunk_index_ + 1 < chunk_buffer_.size()) {
@@ -65,18 +93,11 @@ public:
             co_return true;
         }
 
-        if (is_eof_ || !reader_) {
-            is_eof_ = true;
-            co_return false;
-        }
+        if (is_eof_) co_return false;
 
         co_await schedule_on(executor_);
-
-        if (options_.stop_token.has_value() && options_.stop_token->stop_requested()) {
-            is_eof_ = true;
-            throw OperationCancelled("AsyncRowStream cancelled by stop_token");
-        }
-
+        open();
+        if (!reader_) co_return false;
         chunk_buffer_.clear();
         chunk_index_ = 0;
 
@@ -123,19 +144,14 @@ public:
     }
 
 private:
-    std::unique_ptr<IPreparedStatement> stmt_;
-    std::unique_ptr<IDataReader> reader_;
-    ExecutionOptions options_;
-    std::shared_ptr<IAsyncExecutor> executor_;
     std::vector<RowRecord> chunk_buffer_;
     size_t chunk_index_ = 0;
     bool is_eof_ = false;
     bool started_ = false;
-    std::optional<std::stop_callback<std::function<void()>>> stop_cb_;
 };
 
 template <typename Entity, typename Mapper>
-class AsyncEntityStream {
+class AsyncEntityStream : private detail::StreamSource {
 public:
     AsyncEntityStream(
         std::unique_ptr<IPreparedStatement> stmt,
@@ -143,46 +159,21 @@ public:
         Mapper mapper,
         ExecutionOptions options = {},
         std::shared_ptr<IAsyncExecutor> executor = nullptr
-    ) : stmt_(std::move(stmt))
-      , reader_(std::move(reader))
-      , mapper_(std::move(mapper))
-      , options_(std::move(options))
-      , executor_(executor ? std::move(executor) : get_default_executor())
-    {
+    ) : StreamSource(std::move(stmt), std::move(reader), std::move(options), std::move(executor)), mapper_(std::move(mapper)) {
         chunk_buffer_.reserve(64);
-        if (options_.stop_token.has_value() && options_.stop_token->stop_possible() && stmt_) {
-            stop_cb_.emplace(*options_.stop_token, [stmt = stmt_.get()]() {
-                try { stmt->cancel(); } catch (...) {}
-            });
-        }
     }
 
-    AsyncEntityStream(const AsyncEntityStream&) = delete;
-    AsyncEntityStream& operator=(const AsyncEntityStream&) = delete;
-
-    AsyncEntityStream(AsyncEntityStream&& other) noexcept
-        : stmt_(std::move(other.stmt_))
-        , reader_(std::move(other.reader_))
-        , mapper_(std::move(other.mapper_))
-        , options_(std::move(other.options_))
-        , executor_(std::move(other.executor_))
-        , chunk_buffer_(std::move(other.chunk_buffer_))
-        , chunk_index_(other.chunk_index_)
-        , is_eof_(other.is_eof_)
-        , started_(other.started_)
-    {
-        if (options_.stop_token.has_value() && options_.stop_token->stop_possible() && stmt_) {
-            stop_cb_.emplace(*options_.stop_token, [stmt = stmt_.get()]() {
-                try { stmt->cancel(); } catch (...) {}
-            });
-        }
+    AsyncEntityStream(detail::PendingStream pending, Mapper mapper, ExecutionOptions options,
+                     std::shared_ptr<IAsyncExecutor> executor)
+        : StreamSource(std::move(pending), std::move(options), std::move(executor)), mapper_(std::move(mapper)) {
+        chunk_buffer_.reserve(64);
     }
 
-    AsyncEntityStream& operator=(AsyncEntityStream&& other) noexcept = delete;
-
-    ~AsyncEntityStream() = default;
+    AsyncEntityStream(AsyncEntityStream&&) = default;
+    AsyncEntityStream& operator=(AsyncEntityStream&&) = delete;
 
     Task<bool> next() {
+        check_cancelled();
         if (!started_) {
             started_ = true;
         } else if (chunk_index_ + 1 < chunk_buffer_.size()) {
@@ -190,18 +181,11 @@ public:
             co_return true;
         }
 
-        if (is_eof_ || !reader_) {
-            is_eof_ = true;
-            co_return false;
-        }
+        if (is_eof_) co_return false;
 
         co_await schedule_on(executor_);
-
-        if (options_.stop_token.has_value() && options_.stop_token->stop_requested()) {
-            is_eof_ = true;
-            throw OperationCancelled("AsyncEntityStream cancelled by stop_token");
-        }
-
+        open();
+        if (!reader_) co_return false;
         chunk_buffer_.clear();
         chunk_index_ = 0;
 
@@ -252,16 +236,11 @@ public:
     }
 
 private:
-    std::unique_ptr<IPreparedStatement> stmt_;
-    std::unique_ptr<IDataReader> reader_;
     Mapper mapper_;
-    ExecutionOptions options_;
-    std::shared_ptr<IAsyncExecutor> executor_;
     std::vector<Entity> chunk_buffer_;
     size_t chunk_index_ = 0;
     bool is_eof_ = false;
     bool started_ = false;
-    std::optional<std::stop_callback<std::function<void()>>> stop_cb_;
 };
 
 } // namespace cpplinq

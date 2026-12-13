@@ -88,4 +88,4 @@ The variant includes the following node types.
 - **Join builders** assemble pairs or tuples from per-entity mappers. Left joins use an optional entity for each nullable side.
 
 ### 1.6 Thread-Safe Connection Pool
-- **`ConnectionPool<Backend>`** leases connections through `PooledConnection`. Synchronous acquisition supports a wait timeout. The pool checks `is_open()` when a lease is returned and discards closed connections. See the [pooling guide](connection_pool.md) and [asynchronous operations](async_operations.md).
+- **`ConnectionPool<Backend>`** leases connections through `PooledConnection`. Both synchronous and coroutine acquisition support a wait timeout. The pool checks `is_open()` when a lease is returned and discards closed connections. See the [pooling guide](connection_pool.md) and [asynchronous operations](async_operations.md).

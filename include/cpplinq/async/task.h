@@ -107,38 +107,7 @@ public:
     }
 
     T get() {
-        if (!handle_) throw DbException("Task is empty or has been moved");
-        std::mutex mtx;
-        std::condition_variable cv;
-        bool done = false;
-        std::variant<std::monostate, T, std::exception_ptr> out;
-
-        auto waiter = [](Task<T> t, std::mutex& m, std::condition_variable& c, bool& d,
-                         std::variant<std::monostate, T, std::exception_ptr>& res) -> detail::SyncWaitTask {
-            try {
-                auto val = co_await t;
-                std::lock_guard<std::mutex> lk(m);
-                res.template emplace<1>(std::move(val));
-            } catch (...) {
-                std::lock_guard<std::mutex> lk(m);
-                res.template emplace<2>(std::current_exception());
-            }
-            {
-                std::lock_guard<std::mutex> lk(m);
-                d = true;
-            }
-            c.notify_all();
-        };
-
-        waiter(std::move(*this), mtx, cv, done, out);
-
-        std::unique_lock<std::mutex> lock(mtx);
-        cv.wait(lock, [&]() { return done; });
-
-        if (std::holds_alternative<std::exception_ptr>(out)) {
-            std::rethrow_exception(std::get<std::exception_ptr>(out));
-        }
-        return std::move(std::get<1>(out));
+        return to_future().get();
     }
 
     std::future<T> to_future() {
@@ -235,35 +204,7 @@ public:
     }
 
     void get() {
-        if (!handle_) throw DbException("Task is empty or has been moved");
-        std::mutex mtx;
-        std::condition_variable cv;
-        bool done = false;
-        std::exception_ptr out_ex;
-
-        auto waiter = [](Task<void> t, std::mutex& m, std::condition_variable& c, bool& d,
-                         std::exception_ptr& ex) -> detail::SyncWaitTask {
-            try {
-                co_await t;
-            } catch (...) {
-                std::lock_guard<std::mutex> lk(m);
-                ex = std::current_exception();
-            }
-            {
-                std::lock_guard<std::mutex> lk(m);
-                d = true;
-            }
-            c.notify_all();
-        };
-
-        waiter(std::move(*this), mtx, cv, done, out_ex);
-
-        std::unique_lock<std::mutex> lock(mtx);
-        cv.wait(lock, [&]() { return done; });
-
-        if (out_ex) {
-            std::rethrow_exception(out_ex);
-        }
+        return to_future().get();
     }
 
     std::future<void> to_future() {

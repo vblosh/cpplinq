@@ -31,7 +31,9 @@ This document details the asynchronous architecture, C++20 coroutine engine, thr
                               └───────────────────────────┘
 ```
 
-The default executor uses a worker thread pool. The coroutine methods on `DbContext` use the context's executor by default. Query builders accept an executor per call, and prepared-query coroutine methods use the default executor. Context, builder, and prepared-statement objects must stay alive until their tasks finish. Keep referenced arguments alive as well and use separate connections for concurrent operations.
+The default executor uses a worker pool with a queue of 1,024 jobs. Pass a different capacity as the second argument to `DefaultThreadPool(thread_count, capacity)`. A full queue rejects new work with `DbException`. Context operations use the context executor, query builders accept a per-call executor, and prepared queries use the default executor.
+
+Tasks start when awaited or consumed through `.get()` or `.to_future()`. A query task copies its builder. CRUD tasks own their argument values, and raw SQL tasks copy the SQL text. Keep the context, prepared statements, leases, and any storage referenced by views or pointers alive through completion. Keep a stream alive while awaiting its methods. Use separate connections for concurrent operations.
 
 ---
 
@@ -188,9 +190,9 @@ Task<void> run_prepared(DbContext<sqlite>& db) {
 
 ## 6. Asynchronous Connection Pool Acquisition
 
-`acquire_async()` can take an idle connection immediately or open a new connection synchronously when the pool has capacity. At capacity, it queues the coroutine and suspends while waiting for a lease. An open connection returned to the pool is handed to the oldest queued waiter, and the waiter's executor resumes it. Closing the pool completes queued acquisitions with `DbException`.
+`acquire_async()` schedules acquisition on the selected executor. Waiting for capacity occupies a worker, and opening a connection happens outside the pool lock. If work holding a lease needs the same executor to finish, reserve enough workers for that work or use a separate executor for acquisition.
 
-The `ExecutionOptions` overload checks the stop token before acquisition. A suspended acquisition waits for a connection return or pool closure. The async wait currently has no timer and does not react to a stop request received after queueing.
+The wait for capacity uses `PoolConfig::acquire_timeout` unless `ExecutionOptions::query_timeout_seconds` overrides it. Time in the executor queue and driver connection setup are separate. A stop request interrupts the capacity wait with `OperationCancelled`. Timeout and pool closure raise `DbException`.
 
 ```cpp
 Task<void> handle_request(std::shared_ptr<ConnectionPool<sqlite>> pool) {
@@ -199,7 +201,7 @@ Task<void> handle_request(std::shared_ptr<ConnectionPool<sqlite>> pool) {
     auto ctx = conn.get_context();
 
     auto users = co_await ctx.from(users_table).to_list_async();
-} // conn is returned to the pool on scope exit, waking up any suspended acquire_async()
+} // The lease returns to the pool on scope exit.
 ```
 
 ### Context Scope Helper
@@ -220,7 +222,7 @@ Task<std::optional<User>> run_pooled(std::shared_ptr<ConnectionPool<sqlite>> poo
 
 ## 7. Chunked Streaming with `stream_async()`
 
-Query-builder `stream_async()` returns an `AsyncEntityStream`, and `IConnection::stream_async()` returns an `AsyncRowStream`. Creating either stream prepares and executes the query synchronously. An awaited `next()` schedules each refill of up to 64 rows on the executor.
+Query-builder `stream_async()` returns an `AsyncEntityStream`, and `IConnection::stream_async()` returns an `AsyncRowStream`. The first awaited `next()` prepares and executes the query on the executor. Each refill reads up to 64 rows. Opening errors surface on the first read.
 
 ```cpp
 Task<void> process_large_dataset(DbContext<sqlite>& db) {
@@ -243,7 +245,7 @@ Task<void> process_large_dataset(DbContext<sqlite>& db) {
 
 ## 8. Cooperative Cancellation & Timeouts
 
-Coroutine query methods such as `to_list_async()` check `ExecutionOptions::stop_token` on the executor before invoking the synchronous query. The query then runs with its ordinary driver settings. Use `stream_async(options)` to forward timeout and cancellation options to the prepared statement and to check cancellation during chunk reads. Buffered rows may still be delivered until a refill is required.
+Query-builder operations check cancellation before execution and forward supplied timeouts and stop tokens to prepared statements. Streams also check cancellation before returning buffered rows. Driver support determines whether an active call can be interrupted. SQLite applies the timeout to lock contention. SQLite, PostgreSQL, and MySQL use connection settings that can persist for subsequent operations on the same connection.
 
 ```cpp
 Task<void> cancellable_query(DbContext<sqlite>& db, std::stop_token stop_token) {

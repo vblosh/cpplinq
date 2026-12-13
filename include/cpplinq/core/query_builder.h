@@ -24,16 +24,24 @@ namespace cpplinq {
 
 namespace detail {
 
+inline void configure_statement(IPreparedStatement& stmt, const ExecutionOptions& options) {
+    if (options.query_timeout_seconds) stmt.set_timeout(*options.query_timeout_seconds);
+    if (options.stop_token) {
+        stmt.set_stop_token(*options.stop_token);
+        if (options.stop_token->stop_requested()) throw OperationCancelled("Query cancelled");
+    }
+}
+
 // The operation owns its query state across suspension.
 template <typename Operation>
-Task<std::invoke_result_t<Operation&>> run_query_async(
+Task<std::invoke_result_t<Operation&, const ExecutionOptions&>> run_query_async(
     Operation operation, ExecutionOptions options, std::shared_ptr<IAsyncExecutor> exec
 ) {
     co_await schedule_on(exec);
     if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
         throw OperationCancelled("Query cancelled by stop_token");
     }
-    co_return operation();
+    co_return operation(options);
 }
 
 } // namespace detail
@@ -144,10 +152,11 @@ public:
 
         std::unique_ptr<IPreparedStatement> stmt;
         std::unique_ptr<IDataReader> reader;
-        if (result.params.empty()) {
+        if (result.params.empty() && !options_.stop_token && !options_.query_timeout_seconds) {
             reader = conn_.execute_query_direct(result.sql);
         } else {
             stmt = conn_.prepare(result.sql);
+            detail::configure_statement(*stmt, options_);
             for (size_t i = 0; i < result.params.size(); ++i) {
                 stmt->bind(static_cast<int>(i), result.params[i]);
             }
@@ -192,21 +201,30 @@ public:
 
     Task<ChunkedList<ResultType, 64>> to_list_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         return detail::run_query_async(
-            [query = *this]() mutable { return query.to_list(); },
+            [query = *this](const ExecutionOptions& opts) mutable {
+                query.options_ = opts;
+                return query.to_list();
+            },
             std::move(options), std::move(exec)
         );
     }
 
     Task<std::optional<ResultType>> first_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         return detail::run_query_async(
-            [query = *this]() mutable { return query.first(); },
+            [query = *this](const ExecutionOptions& opts) mutable {
+                query.options_ = opts;
+                return query.first();
+            },
             std::move(options), std::move(exec)
         );
     }
 
     Task<size_t> count_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         return detail::run_query_async(
-            [query = *this]() mutable { return query.count(); },
+            [query = *this](const ExecutionOptions& opts) mutable {
+                query.options_ = opts;
+                return query.count();
+            },
             std::move(options), std::move(exec)
         );
     }
@@ -222,6 +240,7 @@ public:
 
 private:
     IConnection& conn_;
+    ExecutionOptions options_;
     std::string primary_table_;
     Tuple1 primary_cols_;
     std::string joined_table_;
@@ -386,10 +405,11 @@ public:
 
         std::unique_ptr<IPreparedStatement> stmt;
         std::unique_ptr<IDataReader> reader;
-        if (result.params.empty()) {
+        if (result.params.empty() && !options_.stop_token && !options_.query_timeout_seconds) {
             reader = conn_.execute_query_direct(result.sql);
         } else {
             stmt = conn_.prepare(result.sql);
+            detail::configure_statement(*stmt, options_);
             for (size_t i = 0; i < result.params.size(); ++i) {
                 stmt->bind(static_cast<int>(i), result.params[i]);
             }
@@ -446,27 +466,37 @@ public:
 
     Task<ChunkedList<ResultType, 64>> to_list_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         return detail::run_query_async(
-            [query = *this]() mutable { return query.to_list(); },
+            [query = *this](const ExecutionOptions& opts) mutable {
+                query.options_ = opts;
+                return query.to_list();
+            },
             std::move(options), std::move(exec)
         );
     }
 
     Task<std::optional<ResultType>> first_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         return detail::run_query_async(
-            [query = *this]() mutable { return query.first(); },
+            [query = *this](const ExecutionOptions& opts) mutable {
+                query.options_ = opts;
+                return query.first();
+            },
             std::move(options), std::move(exec)
         );
     }
 
     Task<size_t> count_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         return detail::run_query_async(
-            [query = *this]() mutable { return query.count(); },
+            [query = *this](const ExecutionOptions& opts) mutable {
+                query.options_ = opts;
+                return query.count();
+            },
             std::move(options), std::move(exec)
         );
     }
 
 private:
     IConnection& conn_;
+    ExecutionOptions options_;
     std::string primary_table_;
     Tuple1 primary_cols_;
     std::string joined_table2_;
@@ -595,10 +625,11 @@ public:
 
         std::unique_ptr<IPreparedStatement> stmt;
         std::unique_ptr<IDataReader> reader;
-        if (result.params.empty()) {
+        if (result.params.empty() && !options_.stop_token && !options_.query_timeout_seconds) {
             reader = conn_.execute_query_direct(result.sql);
         } else {
             stmt = conn_.prepare(result.sql);
+            detail::configure_statement(*stmt, options_);
             for (size_t i = 0; i < result.params.size(); ++i) {
                 stmt->bind(static_cast<int>(i), result.params[i]);
             }
@@ -629,27 +660,37 @@ public:
 
     Task<ChunkedList<Entity, 64>> to_list_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         return detail::run_query_async(
-            [query = *this]() mutable { return query.to_list(); },
+            [query = *this](const ExecutionOptions& opts) mutable {
+                query.options_ = opts;
+                return query.to_list();
+            },
             std::move(options), std::move(exec)
         );
     }
 
     Task<std::optional<Entity>> first_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         return detail::run_query_async(
-            [query = *this]() mutable { return query.first(); },
+            [query = *this](const ExecutionOptions& opts) mutable {
+                query.options_ = opts;
+                return query.first();
+            },
             std::move(options), std::move(exec)
         );
     }
 
     Task<size_t> count_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         return detail::run_query_async(
-            [query = *this]() mutable { return query.count(); },
+            [query = *this](const ExecutionOptions& opts) mutable {
+                query.options_ = opts;
+                return query.count();
+            },
             std::move(options), std::move(exec)
         );
     }
 
 private:
     IConnection& conn_;
+    ExecutionOptions options_;
     std::string base_table_;
     std::tuple<ColumnDefs...> columns_;
     std::optional<expr::ExprNode> base_where_;
@@ -888,10 +929,11 @@ public:
         }
         std::unique_ptr<IPreparedStatement> stmt;
         std::unique_ptr<IDataReader> reader;
-        if (result.params.empty()) {
+        if (result.params.empty() && !options_.stop_token && !options_.query_timeout_seconds) {
             reader = conn_.execute_query_direct(result.sql);
         } else {
             stmt = conn_.prepare(result.sql);
+            detail::configure_statement(*stmt, options_);
             bind_params(*stmt, result.params);
             reader = stmt->execute_query();
         }
@@ -954,10 +996,11 @@ public:
         auto result = gen.generate_count(table_name_, where_clause_);
         std::unique_ptr<IPreparedStatement> stmt;
         std::unique_ptr<IDataReader> reader;
-        if (result.params.empty()) {
+        if (result.params.empty() && !options_.stop_token && !options_.query_timeout_seconds) {
             reader = conn_.execute_query_direct(result.sql);
         } else {
             stmt = conn_.prepare(result.sql);
+            detail::configure_statement(*stmt, options_);
             bind_params(*stmt, result.params);
             reader = stmt->execute_query();
         }
@@ -977,10 +1020,11 @@ public:
         auto result = gen.generate_count(table_name_, where_clause_, true, col_name);
         std::unique_ptr<IPreparedStatement> stmt;
         std::unique_ptr<IDataReader> reader;
-        if (result.params.empty()) {
+        if (result.params.empty() && !options_.stop_token && !options_.query_timeout_seconds) {
             reader = conn_.execute_query_direct(result.sql);
         } else {
             stmt = conn_.prepare(result.sql);
+            detail::configure_statement(*stmt, options_);
             bind_params(*stmt, result.params);
             reader = stmt->execute_query();
         }
@@ -1014,10 +1058,11 @@ public:
     size_t update(std::vector<expr::AssignExpr> assignments) {
         SqlGenerator gen(conn_.dialect());
         auto result = gen.generate_update(table_name_, assignments, where_clause_);
-        if (result.params.empty()) {
+        if (result.params.empty() && !options_.stop_token && !options_.query_timeout_seconds) {
             return conn_.execute_non_query_direct(result.sql);
         } else {
             auto stmt = conn_.prepare(result.sql);
+            detail::configure_statement(*stmt, options_);
             bind_params(*stmt, result.params);
             return stmt->execute_non_query();
         }
@@ -1036,10 +1081,11 @@ public:
     size_t remove() {
         SqlGenerator gen(conn_.dialect());
         auto result = gen.generate_delete(table_name_, where_clause_);
-        if (result.params.empty()) {
+        if (result.params.empty() && !options_.stop_token && !options_.query_timeout_seconds) {
             return conn_.execute_non_query_direct(result.sql);
         } else {
             auto stmt = conn_.prepare(result.sql);
+            detail::configure_statement(*stmt, options_);
             bind_params(*stmt, result.params);
             return stmt->execute_non_query();
         }
@@ -1097,10 +1143,11 @@ public:
         );
         std::unique_ptr<IPreparedStatement> stmt;
         std::unique_ptr<IDataReader> reader;
-        if (result.params.empty()) {
+        if (result.params.empty() && !options_.stop_token && !options_.query_timeout_seconds) {
             reader = conn_.execute_query_direct(result.sql);
         } else {
             stmt = conn_.prepare(result.sql);
+            detail::configure_statement(*stmt, options_);
             bind_params(*stmt, result.params);
             reader = stmt->execute_query();
         }
@@ -1110,7 +1157,10 @@ public:
     // Terminal async: to_list_async
     Task<ChunkedList<Entity, 64>> to_list_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         return detail::run_query_async(
-            [query = *this]() mutable { return query.to_list(); },
+            [query = *this](const ExecutionOptions& opts) mutable {
+                query.options_ = opts;
+                return query.to_list();
+            },
             std::move(options), std::move(exec)
         );
     }
@@ -1128,31 +1178,20 @@ public:
                                          order_clauses_, limit_, offset_, is_distinct_,
                                          group_by_clauses_, having_clause_);
         }
-        std::unique_ptr<IPreparedStatement> stmt;
-        std::unique_ptr<IDataReader> reader;
-        if (result.params.empty() && !options.query_timeout_seconds.has_value() && !options.stop_token.has_value()) {
-            reader = conn_.execute_query_direct(result.sql);
-        } else {
-            stmt = conn_.prepare(result.sql);
-            if (options.query_timeout_seconds.has_value()) {
-                stmt->set_timeout(*options.query_timeout_seconds);
-            }
-            if (options.stop_token.has_value()) {
-                stmt->set_stop_token(*options.stop_token);
-            }
-            bind_params(*stmt, result.params);
-            reader = stmt->execute_query();
-        }
         RowMapper<Entity, ColumnDefs...> mapper(columns_);
         return AsyncEntityStream<Entity, RowMapper<Entity, ColumnDefs...>>(
-            std::move(stmt), std::move(reader), std::move(mapper), std::move(options), std::move(exec)
+            detail::PendingStream{conn_, std::move(result.sql), std::move(result.params)},
+            std::move(mapper), std::move(options), std::move(exec)
         );
     }
 
     // Terminal async: first_async
     Task<std::optional<Entity>> first_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         return detail::run_query_async(
-            [query = *this]() mutable { return query.first(); },
+            [query = *this](const ExecutionOptions& opts) mutable {
+                query.options_ = opts;
+                return query.first();
+            },
             std::move(options), std::move(exec)
         );
     }
@@ -1160,7 +1199,10 @@ public:
     // Terminal async: count_async
     Task<size_t> count_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         return detail::run_query_async(
-            [query = *this]() mutable { return query.count(); },
+            [query = *this](const ExecutionOptions& opts) mutable {
+                query.options_ = opts;
+                return query.count();
+            },
             std::move(options), std::move(exec)
         );
     }
@@ -1168,7 +1210,10 @@ public:
     // Terminal async: count_distinct_async
     Task<size_t> count_distinct_async(const expr::Expr& column, ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         return detail::run_query_async(
-            [query = *this, column]() mutable { return query.count_distinct(column); },
+            [query = *this, column](const ExecutionOptions& opts) mutable {
+                query.options_ = opts;
+                return query.count_distinct(column);
+            },
             std::move(options), std::move(exec)
         );
     }
@@ -1176,7 +1221,10 @@ public:
     // Terminal async: avg_async
     Task<std::optional<double>> avg_async(const expr::Expr& column, ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         return detail::run_query_async(
-            [query = *this, column]() mutable { return query.avg(column); },
+            [query = *this, column](const ExecutionOptions& opts) mutable {
+                query.options_ = opts;
+                return query.avg(column);
+            },
             std::move(options), std::move(exec)
         );
     }
@@ -1184,7 +1232,10 @@ public:
     // Terminal async: sum_async
     Task<std::optional<double>> sum_async(const expr::Expr& column, ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         return detail::run_query_async(
-            [query = *this, column]() mutable { return query.sum(column); },
+            [query = *this, column](const ExecutionOptions& opts) mutable {
+                query.options_ = opts;
+                return query.sum(column);
+            },
             std::move(options), std::move(exec)
         );
     }
@@ -1192,7 +1243,10 @@ public:
     // Terminal async: min_val_async
     Task<std::optional<double>> min_val_async(const expr::Expr& column, ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         return detail::run_query_async(
-            [query = *this, column]() mutable { return query.min_val(column); },
+            [query = *this, column](const ExecutionOptions& opts) mutable {
+                query.options_ = opts;
+                return query.min_val(column);
+            },
             std::move(options), std::move(exec)
         );
     }
@@ -1200,7 +1254,10 @@ public:
     // Terminal async: max_val_async
     Task<std::optional<double>> max_val_async(const expr::Expr& column, ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         return detail::run_query_async(
-            [query = *this, column]() mutable { return query.max_val(column); },
+            [query = *this, column](const ExecutionOptions& opts) mutable {
+                query.options_ = opts;
+                return query.max_val(column);
+            },
             std::move(options), std::move(exec)
         );
     }
@@ -1208,7 +1265,10 @@ public:
     // Terminal async: update_async
     Task<size_t> update_async(std::vector<expr::AssignExpr> assignments, ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         return detail::run_query_async(
-            [query = *this, assignments = std::move(assignments)]() mutable { return query.update(std::move(assignments)); },
+            [query = *this, assignments = std::move(assignments)](const ExecutionOptions& opts) mutable {
+                query.options_ = opts;
+                return query.update(std::move(assignments));
+            },
             std::move(options), std::move(exec)
         );
     }
@@ -1216,7 +1276,10 @@ public:
     // Terminal async: remove_async
     Task<size_t> remove_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         return detail::run_query_async(
-            [query = *this]() mutable { return query.remove(); },
+            [query = *this](const ExecutionOptions& opts) mutable {
+                query.options_ = opts;
+                return query.remove();
+            },
             std::move(options), std::move(exec)
         );
     }
@@ -1224,13 +1287,17 @@ public:
     // Terminal async: exists_async
     Task<bool> exists_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         return detail::run_query_async(
-            [query = *this]() mutable { return query.exists(); },
+            [query = *this](const ExecutionOptions& opts) mutable {
+                query.options_ = opts;
+                return query.exists();
+            },
             std::move(options), std::move(exec)
         );
     }
 
 private:
     IConnection& conn_;
+    ExecutionOptions options_;
     std::string table_name_;
     const std::tuple<ColumnDefs...>& columns_;
     std::optional<expr::ExprNode> where_clause_;
@@ -1258,10 +1325,11 @@ private:
         auto result = gen.generate_aggregate(func_name, table_name_, col_name, where_clause_);
         std::unique_ptr<IPreparedStatement> stmt;
         std::unique_ptr<IDataReader> reader;
-        if (result.params.empty()) {
+        if (result.params.empty() && !options_.stop_token && !options_.query_timeout_seconds) {
             reader = conn_.execute_query_direct(result.sql);
         } else {
             stmt = conn_.prepare(result.sql);
+            detail::configure_statement(*stmt, options_);
             bind_params(*stmt, result.params);
             reader = stmt->execute_query();
         }

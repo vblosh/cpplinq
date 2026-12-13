@@ -95,20 +95,20 @@ public:
 
     // Execute query asynchronously and return typed ChunkedList<Entity, 64>
     template <typename... Args>
-    Task<ChunkedList<Entity, 64>> execute_async(const Args&... args) {
+    Task<ChunkedList<Entity, 64>> execute_async(Args... args) {
         co_await schedule_on(nullptr);
         co_return execute(args...);
     }
 
     // Alias for execute_async: to_list_async
     template <typename... Args>
-    Task<ChunkedList<Entity, 64>> to_list_async(const Args&... args) {
-        return execute_async(args...);
+    Task<ChunkedList<Entity, 64>> to_list_async(Args... args) {
+        return execute_async(std::move(args)...);
     }
 
     // Return first matching entity asynchronously, or std::nullopt
     template <typename... Args>
-    Task<std::optional<Entity>> first_async(const Args&... args) {
+    Task<std::optional<Entity>> first_async(Args... args) {
         co_await schedule_on(nullptr);
         co_return first(args...);
     }
@@ -197,7 +197,7 @@ public:
     }
 
     template <typename... Args>
-    Task<size_t> execute_async(const Args&... args) {
+    Task<size_t> execute_async(Args... args) {
         co_await schedule_on(nullptr);
         co_return execute(args...);
     }

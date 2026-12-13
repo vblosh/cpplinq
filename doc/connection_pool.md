@@ -53,7 +53,7 @@ Without a pool, under high concurrency (e.g., hundreds of concurrent API request
 |---|---|---|---|
 | `min_connections` | `size_t` | `1` | Number of connections the pool attempts to open during initialization. Later connections open on demand. |
 | `max_connections` | `size_t` | `10` | Hard upper bound on total open connections (active + idle). |
-| `acquire_timeout` | `std::chrono::milliseconds` | `5000ms` (5s) | Timeout for the synchronous wait for pool capacity. Opening a new database connection can take additional time. |
+| `acquire_timeout` | `std::chrono::milliseconds` | `5000ms` (5s) | Default wait for pool capacity with both `acquire()` and `acquire_async()`. Opening a new database connection can take additional time. |
 
 ---
 
@@ -78,7 +78,7 @@ Even if an exception is thrown inside the block, C++ stack unwinding guarantees 
 ### 4.2 Dynamic Sizing & Thread Synchronization
 - **Idle reuse** leases an available connection without opening a new one.
 - **Dynamic Expansion**: If all idle connections are leased but `total_connections_ < max_connections`, a new connection is spawned on-demand.
-- **Wait with Condition Variable**: If all `max_connections` are currently active, acquiring threads safely sleep on `std::condition_variable` until another thread releases a connection or the timeout expires.
+- **Wait with Condition Variable**: If all `max_connections` are currently active, acquiring threads safely sleep on `std::condition_variable_any` until capacity becomes available, acquisition is cancelled, the pool closes, or the timeout expires.
 
 ### 4.3 Connection Check on Return
 When a lease is returned, the pool checks `conn->is_open()` and discards closed connections. It reuses idle connections as-is and can open a replacement on a later acquisition. The check relies on the driver's connection state, which may lag a network or server failure.

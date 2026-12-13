@@ -233,6 +233,7 @@ void SqlitePreparedStatement::set_timeout(uint32_t seconds) {
 }
 
 void SqlitePreparedStatement::set_stop_token(std::stop_token token) {
+    stop_cb_.reset();
     stop_token_ = token;
     if (token.stop_possible() && db_) {
         stop_cb_.emplace(token, [this]() {

@@ -538,11 +538,17 @@ public:
 
     // Direct SQL execution asynchronously
     Task<void> execute_raw_async(std::string_view sql, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        return execute_owned_async(std::string(sql), std::move(exec));
+    }
+
+private:
+    Task<void> execute_owned_async(std::string sql, std::shared_ptr<IAsyncExecutor> exec) {
         co_await schedule_on(exec ? exec : executor());
         execute_raw(sql);
         co_return;
     }
 
+public:
     // Transaction scope
     Transaction begin_transaction() {
         return Transaction(*conn_);
@@ -555,7 +561,7 @@ public:
 
     // Asynchronous ensure table
     template <typename Entity, typename... Cols>
-    Task<void> ensure_table_async(const TableDef<Entity, Cols...>& table, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+    Task<void> ensure_table_async(TableDef<Entity, Cols...> table, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         co_await schedule_on(exec ? exec : executor());
         ensure_table(table);
         co_return;
@@ -563,15 +569,15 @@ public:
 
     // Asynchronous single entity insert
     template <typename Entity, typename... Cols>
-    Task<int64_t> insert_async(const TableDef<Entity, Cols...>& table, const Entity& entity, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+    Task<int64_t> insert_async(TableDef<Entity, Cols...> table, Entity entity, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         co_await schedule_on(exec ? exec : executor());
         co_return insert(table, entity);
     }
 
     // Asynchronous batch insert
     template <typename Entity, typename... Cols>
-    Task<void> insert_many_async(const TableDef<Entity, Cols...>& table,
-                                 const std::vector<Entity>& entities,
+    Task<void> insert_many_async(TableDef<Entity, Cols...> table,
+                                 std::vector<Entity> entities,
                                  size_t chunk_size = 0,
                                  std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         co_await schedule_on(exec ? exec : executor());
@@ -581,8 +587,8 @@ public:
 
     // Asynchronous batch delete
     template <typename Entity, typename PkType, typename... Cols>
-    Task<size_t> delete_many_async(const TableDef<Entity, Cols...>& table,
-                                   const std::vector<PkType>& ids,
+    Task<size_t> delete_many_async(TableDef<Entity, Cols...> table,
+                                   std::vector<PkType> ids,
                                    size_t chunk_size = 0,
                                    std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         co_await schedule_on(exec ? exec : executor());
@@ -591,8 +597,8 @@ public:
 
     // Asynchronous batch update
     template <typename Entity, typename... Cols>
-    Task<size_t> update_many_async(const TableDef<Entity, Cols...>& table,
-                                   const std::vector<Entity>& entities,
+    Task<size_t> update_many_async(TableDef<Entity, Cols...> table,
+                                   std::vector<Entity> entities,
                                    size_t chunk_size = 0,
                                    std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         co_await schedule_on(exec ? exec : executor());
@@ -601,10 +607,10 @@ public:
 
     // Asynchronous batch upsert
     template <typename Entity, typename... Cols>
-    Task<size_t> upsert_many_async(const TableDef<Entity, Cols...>& table,
-                                   const std::vector<Entity>& entities,
-                                   const std::vector<std::string>& conflict_columns = {},
-                                   const std::vector<std::string>& update_columns = {},
+    Task<size_t> upsert_many_async(TableDef<Entity, Cols...> table,
+                                   std::vector<Entity> entities,
+                                   std::vector<std::string> conflict_columns = {},
+                                   std::vector<std::string> update_columns = {},
                                    std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         co_await schedule_on(exec ? exec : executor());
         co_return upsert_many(table, entities, conflict_columns, update_columns);
@@ -612,7 +618,7 @@ public:
 
     // Asynchronous truncate
     template <typename Entity, typename... Cols>
-    Task<void> truncate_async(const TableDef<Entity, Cols...>& table, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+    Task<void> truncate_async(TableDef<Entity, Cols...> table, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
         co_await schedule_on(exec ? exec : executor());
         truncate(table);
         co_return;
@@ -621,10 +627,10 @@ public:
     // Asynchronous upsert
     template <typename Entity, typename... Cols>
     Task<size_t> upsert_async(
-        const TableDef<Entity, Cols...>& table,
-        const Entity& entity,
-        const std::vector<std::string>& conflict_columns = {},
-        const std::vector<std::string>& update_columns = {},
+        TableDef<Entity, Cols...> table,
+        Entity entity,
+        std::vector<std::string> conflict_columns = {},
+        std::vector<std::string> update_columns = {},
         std::shared_ptr<IAsyncExecutor> exec = nullptr
     ) {
         co_await schedule_on(exec ? exec : executor());

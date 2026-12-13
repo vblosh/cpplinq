@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cpplinq/async/task.h"
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <queue>
@@ -20,7 +21,8 @@ public:
 
 class DefaultThreadPool : public IAsyncExecutor {
 public:
-    explicit DefaultThreadPool(size_t thread_count = 0) {
+    explicit DefaultThreadPool(size_t thread_count = 0, size_t capacity = 1024) {
+        state_->capacity = capacity ? capacity : 1;
         if (thread_count == 0) {
             unsigned int hc = std::thread::hardware_concurrency();
             thread_count = hc > 0 ? hc : 4;
@@ -28,8 +30,8 @@ public:
         }
         workers_.reserve(thread_count);
         for (size_t i = 0; i < thread_count; ++i) {
-            workers_.emplace_back([this]() {
-                worker_loop();
+            workers_.emplace_back([state = state_]() {
+                worker_loop(*state);
             });
         }
     }
@@ -43,48 +45,61 @@ public:
 
     void post(std::function<void()> work) override {
         {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (stopping_) {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            if (state_->stopping) {
                 throw DbException("Cannot post work to stopped DefaultThreadPool");
             }
-            tasks_.push(std::move(work));
+            if (state_->tasks.size() >= state_->capacity) throw DbException("Executor queue is full");
+            state_->tasks.push(std::move(work));
         }
-        cv_.notify_one();
+        state_->cv.notify_one();
     }
 
     void shutdown() {
         {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (stopping_) return;
-            stopping_ = true;
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            if (state_->stopping) return;
+            state_->stopping = true;
         }
-        cv_.notify_all();
+        state_->cv.notify_all();
         for (auto& t : workers_) {
             if (t.joinable()) {
-                t.join();
+                if (t.get_id() == std::this_thread::get_id()) t.detach();
+                else t.join();
             }
         }
-        workers_.clear();
     }
 
     size_t thread_count() const noexcept {
-        return workers_.size();
+        std::lock_guard lock(state_->mutex);
+        return state_->stopping ? 0 : workers_.size();
     }
 
 private:
-    void worker_loop() {
+    // A worker can release the last executor owner when a coroutine finishes.
+    struct State {
+        std::queue<std::function<void()>> tasks;
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool stopping = false;
+        size_t capacity = 0;
+    };
+    std::shared_ptr<State> state_ = std::make_shared<State>();
+    std::vector<std::thread> workers_;
+
+    static void worker_loop(State& state) {
         while (true) {
             std::function<void()> task;
             {
-                std::unique_lock<std::mutex> lock(mutex_);
-                cv_.wait(lock, [this]() {
-                    return stopping_ || !tasks_.empty();
+                std::unique_lock<std::mutex> lock(state.mutex);
+                state.cv.wait(lock, [&state]() {
+                    return state.stopping || !state.tasks.empty();
                 });
-                if (stopping_ && tasks_.empty()) {
+                if (state.stopping && state.tasks.empty()) {
                     return;
                 }
-                task = std::move(tasks_.front());
-                tasks_.pop();
+                task = std::move(state.tasks.front());
+                state.tasks.pop();
             }
             if (task) {
                 try {
@@ -96,24 +111,20 @@ private:
         }
     }
 
-    std::vector<std::thread> workers_;
-    std::queue<std::function<void()>> tasks_;
-    mutable std::mutex mutex_;
-    std::condition_variable cv_;
-    bool stopping_ = false;
 };
 
-inline std::shared_ptr<IAsyncExecutor>& default_executor_instance() {
-    static std::shared_ptr<IAsyncExecutor> instance = std::make_shared<DefaultThreadPool>();
+inline std::atomic<std::shared_ptr<IAsyncExecutor>>& default_executor_instance() {
+    static std::atomic<std::shared_ptr<IAsyncExecutor>> instance{std::make_shared<DefaultThreadPool>()};
     return instance;
 }
 
 inline std::shared_ptr<IAsyncExecutor> get_default_executor() {
-    return default_executor_instance();
+    return default_executor_instance().load();
 }
 
 inline void set_default_executor(std::shared_ptr<IAsyncExecutor> executor) {
-    default_executor_instance() = std::move(executor);
+    if (!executor) throw DbException("Default executor cannot be null");
+    default_executor_instance().store(std::move(executor));
 }
 
 struct schedule_awaiter {
@@ -136,7 +147,7 @@ inline schedule_awaiter schedule_on(std::shared_ptr<IAsyncExecutor> executor) {
 }
 
 template <typename Fn>
-inline auto schedule(std::shared_ptr<IAsyncExecutor> executor, Fn&& fn)
+inline auto schedule(std::shared_ptr<IAsyncExecutor> executor, Fn fn)
     -> Task<std::decay_t<std::invoke_result_t<Fn>>> {
     using ReturnType = std::decay_t<std::invoke_result_t<Fn>>;
     co_await schedule_on(executor);

@@ -373,36 +373,95 @@ TEST(AsyncOperationsTest, ConnectionPoolAsyncAcquire) {
 
     auto pool = make_pool<sqlite>(":memory:", config);
 
-    run_blocking([&]() -> Task<void> {
-        // Initialize table on one connection
-        co_await pool->with_context_async([](auto& ctx) {
-            ctx.ensure_table(async_users_table);
-            ctx.insert(async_users_table, AsyncUser{0, "Initial", 20, 50.0});
-        });
+    auto first = pool->acquire_async().to_future();
+    auto second = pool->acquire_async().to_future();
+    auto a = first.get();
+    auto b = second.get();
+    ASSERT_EQ(pool->active_count(), 2u);
 
-        // Launch 6 concurrent tasks that lease connections with a simulated delay
-        auto worker = [](std::shared_ptr<ConnectionPool<sqlite>> p, int index) -> Task<int> {
-            auto conn = co_await p->acquire_async();
-            auto ctx = conn.get_context();
-            // Perform small query
-            auto u = ctx.from(async_users_table).first();
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            co_return index * 10 + (u.has_value() ? 1 : 0);
-        };
+    auto waiting = pool->with_context_async([name = std::string("Deferred")](auto& ctx) {
+        ctx.ensure_table(async_users_table);
+        return ctx.insert(async_users_table, AsyncUser{0, name, 25, 1.0});
+    }).to_future();
+    EXPECT_EQ(waiting.wait_for(std::chrono::milliseconds(25)), std::future_status::timeout);
+    a = {};
+    EXPECT_GT(waiting.get(), 0);
+    b = {};
+    EXPECT_EQ(pool->active_count(), 0u);
+}
 
-        std::vector<Task<int>> tasks;
-        for (int i = 0; i < 6; ++i) {
-            tasks.push_back(worker(pool, i));
-        }
+TEST(AsyncOperationsTest, PoolTimeoutCancellationAndClose) {
+    using namespace std::chrono_literals;
+    auto pool = make_pool<sqlite>(":memory:", PoolConfig{1, 1, 50ms});
+    auto held = pool->acquire();
+    EXPECT_THROW(pool->acquire_async().get(), DbException);
 
-        // Await all tasks
-        for (size_t i = 0; i < tasks.size(); ++i) {
-            int val = co_await tasks[i];
-            EXPECT_EQ(val, static_cast<int>(i) * 10 + 1);
-        }
+    std::stop_source source;
+    auto options = ExecutionOptions{10, source.get_token()};
+    auto waiting = pool->acquire_async(options).to_future();
+    EXPECT_EQ(waiting.wait_for(20ms), std::future_status::timeout);
+    source.request_stop();
+    EXPECT_EQ(waiting.wait_for(1s), std::future_status::ready);
+    EXPECT_THROW(waiting.get(), OperationCancelled);
 
-        EXPECT_EQ(pool->active_count(), 0u);
-    }());
+    auto closing = pool->acquire_async(ExecutionOptions{10, {}}).to_future();
+    pool->close();
+    EXPECT_THROW(closing.get(), DbException);
+}
+
+TEST(AsyncOperationsTest, DeferredArgumentsAndStreamOpening) {
+    auto db = connect<sqlite>(":memory:");
+    auto stream = db.from(async_users_table).stream_async();
+    auto raw = db.connection().stream_async(std::string("SELECT name FROM async_users"));
+    db.ensure_table(async_users_table);
+    auto insert = db.insert_async(async_users_table, AsyncUser{0, "Deferred", 20, 1.0});
+    EXPECT_GT(insert.get(), 0);
+    auto batch = db.insert_many_async(async_users_table,
+        std::vector<AsyncUser>{{0, "Second", 22, 2.0}});
+    batch.get();
+    auto sql = db.execute_raw_async(std::string("UPDATE async_users SET age = 42"));
+    sql.get();
+    ASSERT_TRUE(stream.next().get());
+    EXPECT_EQ(stream.current().age, 42);
+    ASSERT_TRUE(raw.next().get());
+    EXPECT_TRUE(raw.next().get());
+    EXPECT_FALSE(raw.next().get());
+}
+
+TEST(AsyncOperationsTest, QueryForwardsTimeoutToStatement) {
+    struct BusyTimeout { int timeout; };
+    const auto settings = table<BusyTimeout>("pragma_busy_timeout",
+        column("timeout", &BusyTimeout::timeout));
+    auto db = connect<sqlite>(":memory:");
+    ExecutionOptions options;
+    options.query_timeout_seconds = 3;
+    auto row = db.from(settings).first_async(options).get();
+    ASSERT_TRUE(row);
+    EXPECT_EQ(row->timeout, 3000);
+}
+
+TEST(AsyncOperationsTest, CancelBufferedStream) {
+    auto db = connect<sqlite>(":memory:");
+    std::stop_source source;
+    ExecutionOptions options;
+    options.stop_token = source.get_token();
+    auto stream = db.connection().stream_async("SELECT 1 UNION ALL SELECT 2", {}, options);
+    ASSERT_TRUE(stream.next().get());
+    source.request_stop();
+    EXPECT_THROW(stream.next().get(), OperationCancelled);
+}
+
+TEST(AsyncOperationsTest, BoundedExecutor) {
+    auto exec = std::make_shared<DefaultThreadPool>(1, 1);
+    std::promise<void> started, release;
+    auto gate = release.get_future();
+    exec->post([&] { started.set_value(); gate.wait(); });
+    started.get_future().wait();
+    auto task = schedule(exec, [value = std::string("owned")] { return value; });
+    auto queued = task.to_future();
+    EXPECT_THROW(schedule(exec, [] {}).get(), DbException);
+    release.set_value();
+    EXPECT_EQ(queued.get(), "owned");
 }
 
 // 9. Asynchronous Chunked Streaming

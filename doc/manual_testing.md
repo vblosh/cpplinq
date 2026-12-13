@@ -31,7 +31,7 @@ Install the vendor ODBC driver for each ODBC database you plan to use. The Postg
 Use a Visual Studio developer shell with the MSVC C++ toolchain, CMake, and the client libraries for the enabled drivers. On Windows, the runtime also needs the client DLLs on its search path.
 
 ### Docker (for Integration Databases)
-The Compose file at `scripts/docker-compose.integration.yml` starts PostgreSQL, MySQL, and SQL Server. Provision Oracle and Informix separately. SQLite tests use in-memory databases.
+The Compose file at `scripts/docker-compose.integration.yml` starts PostgreSQL, MySQL, and SQL Server. Provision Oracle and Informix separately. For Informix on Linux, put the SDK directories `lib`, `lib/cli`, and `lib/esql` on `LD_LIBRARY_PATH`. Match `DB_LOCALE` and `CLIENT_LOCALE` to the test database (for example, `en_us.utf8`). When using the local IBM driver with unixODBC, load the installed `libinformix_compat.so` shim with `LD_PRELOAD` for the Informix test process to handle wide-character conversion. SQLite tests use in-memory databases.
 
 ---
 

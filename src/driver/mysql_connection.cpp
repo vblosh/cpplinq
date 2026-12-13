@@ -365,6 +365,7 @@ MysqlPreparedStatement::MysqlPreparedStatement(MYSQL* conn, std::string sql)
 }
 
 MysqlPreparedStatement::~MysqlPreparedStatement() {
+    stop_cb_.reset();
     if (stmt_) {
         mysql_stmt_close(stmt_);
         stmt_ = nullptr;
@@ -535,6 +536,7 @@ void MysqlPreparedStatement::set_timeout(uint32_t seconds) {
 }
 
 void MysqlPreparedStatement::set_stop_token(std::stop_token token) {
+    stop_cb_.reset();
     stop_token_ = token;
     if (token.stop_possible() && conn_) {
         stop_cb_.emplace(token, [this]() {

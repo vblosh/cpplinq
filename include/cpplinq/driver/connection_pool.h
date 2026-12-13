@@ -9,7 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <vector>
-#include <queue>
+#include <stop_token>
 #include <string>
 #include <functional>
 #include <optional>
@@ -104,48 +104,24 @@ public:
     ConnectionPool& operator=(const ConnectionPool&) = delete;
 
     PooledConnection<Backend> acquire() {
-        std::unique_lock<std::mutex> lock(mutex_);
-        if (closed_) {
-            throw DbException("Cannot acquire connection: ConnectionPool is closed");
+        auto lease = try_acquire(config_.acquire_timeout);
+        if (!lease) {
+            if (is_closed()) throw DbException("Cannot acquire connection: ConnectionPool is closed");
+            throw DbException("Connection acquisition timed out after " +
+                              std::to_string(config_.acquire_timeout.count()) + "ms");
         }
-
-        auto timeout = config_.acquire_timeout;
-        bool success = cv_.wait_for(lock, timeout, [this]() {
-            return closed_ || !idle_connections_.empty() || total_connections_ < config_.max_connections;
-        });
-
-        if (closed_) {
-            throw DbException("Cannot acquire connection: ConnectionPool was closed while waiting");
-        }
-
-        if (!success) {
-            throw DbException("Connection acquisition timed out after " + std::to_string(timeout.count()) + "ms");
-        }
-
-        if (!idle_connections_.empty()) {
-            auto conn = std::move(idle_connections_.back());
-            idle_connections_.pop_back();
-            return PooledConnection<Backend>(this->shared_from_this(), std::move(conn));
-        }
-
-        if (total_connections_ < config_.max_connections) {
-            auto conn = create_new_connection();
-            total_connections_++;
-            return PooledConnection<Backend>(this->shared_from_this(), std::move(conn));
-        }
-
-        throw DbException("Failed to acquire connection from pool");
+        return std::move(*lease);
     }
 
-    std::optional<PooledConnection<Backend>> try_acquire(std::chrono::milliseconds timeout) {
-        std::unique_lock<std::mutex> lock(mutex_);
-        if (closed_) return std::nullopt;
-
-        bool success = cv_.wait_for(lock, timeout, [this]() {
+    std::optional<PooledConnection<Backend>> try_acquire(
+        std::chrono::milliseconds timeout, std::stop_token stop = {}
+    ) {
+        std::unique_lock lock(mutex_);
+        bool ready = cv_.wait_for(lock, stop, timeout, [this] {
             return closed_ || !idle_connections_.empty() || total_connections_ < config_.max_connections;
         });
-
-        if (closed_ || !success) return std::nullopt;
+        if (stop.stop_requested()) throw OperationCancelled("Connection acquisition cancelled");
+        if (closed_ || !ready) return std::nullopt;
 
         if (!idle_connections_.empty()) {
             auto conn = std::move(idle_connections_.back());
@@ -153,13 +129,22 @@ public:
             return PooledConnection<Backend>(this->shared_from_this(), std::move(conn));
         }
 
-        if (total_connections_ < config_.max_connections) {
-            auto conn = create_new_connection();
-            total_connections_++;
-            return PooledConnection<Backend>(this->shared_from_this(), std::move(conn));
+        // Reserve capacity before opening a potentially slow connection outside the lock.
+        ++total_connections_;
+        lock.unlock();
+        std::unique_ptr<IConnection> conn;
+        try {
+            conn = create_new_connection();
+        } catch (...) {
+            lock.lock();
+            --total_connections_;
+            cv_.notify_one();
+            throw;
         }
-
-        return std::nullopt;
+        PooledConnection<Backend> lease(this->shared_from_this(), std::move(conn));
+        if (stop.stop_requested()) throw OperationCancelled("Connection acquisition cancelled");
+        if (is_closed()) return std::nullopt;
+        return lease;
     }
 
     template <typename Func>
@@ -175,130 +160,33 @@ public:
         return fn(ctx);
     }
 
-    struct AsyncWaiter {
-        PooledConnection<Backend> result_conn;
-        std::exception_ptr error;
-        std::coroutine_handle<> awaiting_coro;
-        std::shared_ptr<IAsyncExecutor> executor;
-        bool cancelled = false;
-    };
-
-    struct AcquireAwaiter {
-        std::shared_ptr<ConnectionPool<Backend>> pool;
-        std::chrono::milliseconds timeout;
-        std::optional<std::stop_token> stop_token;
-        std::shared_ptr<IAsyncExecutor> executor;
-        AsyncWaiter waiter;
-
-        bool await_ready() {
-            if (stop_token.has_value() && stop_token->stop_requested()) {
-                waiter.error = std::make_exception_ptr(OperationCancelled("acquire_async cancelled by stop_token"));
-                return true;
-            }
-            std::lock_guard<std::mutex> lock(pool->mutex_);
-            if (pool->closed_) {
-                waiter.error = std::make_exception_ptr(DbException("Cannot acquire connection: ConnectionPool is closed"));
-                return true;
-            }
-            if (!pool->idle_connections_.empty()) {
-                auto conn = std::move(pool->idle_connections_.back());
-                pool->idle_connections_.pop_back();
-                waiter.result_conn = PooledConnection<Backend>(pool, std::move(conn));
-                return true;
-            }
-            if (pool->total_connections_ < pool->config_.max_connections) {
-                auto conn = pool->create_new_connection();
-                pool->total_connections_++;
-                waiter.result_conn = PooledConnection<Backend>(pool, std::move(conn));
-                return true;
-            }
-            return false;
-        }
-
-        void await_suspend(std::coroutine_handle<> h) {
-            waiter.awaiting_coro = h;
-            waiter.executor = executor;
-            std::lock_guard<std::mutex> lock(pool->mutex_);
-            if (pool->closed_) {
-                waiter.error = std::make_exception_ptr(DbException("Cannot acquire connection: ConnectionPool is closed"));
-                if (executor) {
-                    executor->post([h]() { h.resume(); });
-                } else {
-                    h.resume();
-                }
-                return;
-            }
-            if (!pool->idle_connections_.empty()) {
-                auto conn = std::move(pool->idle_connections_.back());
-                pool->idle_connections_.pop_back();
-                waiter.result_conn = PooledConnection<Backend>(pool, std::move(conn));
-                if (executor) {
-                    executor->post([h]() { h.resume(); });
-                } else {
-                    h.resume();
-                }
-                return;
-            }
-            if (pool->total_connections_ < pool->config_.max_connections) {
-                auto conn = pool->create_new_connection();
-                pool->total_connections_++;
-                waiter.result_conn = PooledConnection<Backend>(pool, std::move(conn));
-                if (executor) {
-                    executor->post([h]() { h.resume(); });
-                } else {
-                    h.resume();
-                }
-                return;
-            }
-            pool->async_waiters_.push(&waiter);
-        }
-
-        PooledConnection<Backend> await_resume() {
-            if (waiter.error) {
-                std::rethrow_exception(waiter.error);
-            }
-            return std::move(waiter.result_conn);
-        }
-    };
-
     Task<PooledConnection<Backend>> acquire_async(std::shared_ptr<IAsyncExecutor> exec = nullptr) {
-        if (!exec) exec = get_default_executor();
-        co_return co_await AcquireAwaiter{this->shared_from_this(), config_.acquire_timeout, std::nullopt, std::move(exec), {}};
+        return acquire_async(ExecutionOptions{}, std::move(exec));
     }
 
-    Task<PooledConnection<Backend>> acquire_async(ExecutionOptions options, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
-        if (!exec) exec = get_default_executor();
-        auto timeout = options.query_timeout_seconds.has_value()
-            ? std::chrono::milliseconds(*options.query_timeout_seconds * 1000)
+    Task<PooledConnection<Backend>> acquire_async(ExecutionOptions options,
+                                                  std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        auto timeout = options.query_timeout_seconds
+            ? std::chrono::milliseconds(std::chrono::seconds(*options.query_timeout_seconds))
             : config_.acquire_timeout;
-        co_return co_await AcquireAwaiter{this->shared_from_this(), timeout, options.stop_token, std::move(exec), {}};
+        return schedule(std::move(exec), [pool = this->shared_from_this(), timeout, options] {
+            auto lease = pool->try_acquire(timeout, options.stop_token.value_or(std::stop_token{}));
+            if (!lease) {
+                if (pool->is_closed()) throw DbException("ConnectionPool is closed");
+                throw DbException("Connection acquisition timed out");
+            }
+            return std::move(*lease);
+        });
     }
 
     template <typename Func>
-    auto with_connection_async(Func&& fn, std::shared_ptr<IAsyncExecutor> exec = nullptr)
-        -> Task<std::decay_t<decltype(fn(std::declval<IConnection&>()))>> {
-        auto conn = co_await acquire_async(exec);
-        using ReturnType = std::decay_t<decltype(fn(*conn))>;
-        if constexpr (std::is_void_v<ReturnType>) {
-            fn(*conn);
-            co_return;
-        } else {
-            co_return fn(*conn);
-        }
+    auto with_connection_async(Func fn, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        return with_lease_async<false>(acquire_async(std::move(exec)), std::move(fn));
     }
 
     template <typename Func>
-    auto with_context_async(Func&& fn, std::shared_ptr<IAsyncExecutor> exec = nullptr)
-        -> Task<std::decay_t<decltype(fn(std::declval<DbContext<Backend>&>()))>> {
-        auto conn = co_await acquire_async(exec);
-        auto ctx = conn.get_context();
-        using ReturnType = std::decay_t<decltype(fn(ctx))>;
-        if constexpr (std::is_void_v<ReturnType>) {
-            fn(ctx);
-            co_return;
-        } else {
-            co_return fn(ctx);
-        }
+    auto with_context_async(Func fn, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        return with_lease_async<true>(acquire_async(std::move(exec)), std::move(fn));
     }
 
     size_t size() const {
@@ -327,77 +215,46 @@ public:
 
     void close() {
         std::vector<std::unique_ptr<IConnection>> to_close;
-        std::vector<AsyncWaiter*> waiters_to_abort;
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::lock_guard lock(mutex_);
             if (closed_) return;
             closed_ = true;
             to_close = std::move(idle_connections_);
             total_connections_ -= to_close.size();
-            while (!async_waiters_.empty()) {
-                waiters_to_abort.push_back(async_waiters_.front());
-                async_waiters_.pop();
-            }
-            cv_.notify_all();
         }
-        for (auto* w : waiters_to_abort) {
-            if (w && !w->cancelled) {
-                w->error = std::make_exception_ptr(DbException("ConnectionPool closed while waiting for connection"));
-                if (w->executor) {
-                    w->executor->post([h = w->awaiting_coro]() { h.resume(); });
-                } else {
-                    w->awaiting_coro.resume();
-                }
-            }
-        }
+        cv_.notify_all();
         for (auto& conn : to_close) {
-            if (conn && conn->is_open()) {
-                try { conn->close(); } catch(...) {}
-            }
+            try { conn->close(); } catch (...) {}
         }
     }
 
     void return_connection(std::unique_ptr<IConnection> conn) {
         if (!conn) return;
-
-        AsyncWaiter* waiter_to_resume = nullptr;
-        std::unique_ptr<IConnection> conn_for_waiter;
-
         {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (closed_ || !conn->is_open()) {
-                total_connections_--;
-                try { if (conn->is_open()) conn->close(); } catch(...) {}
-            } else {
-                while (!async_waiters_.empty()) {
-                    auto* w = async_waiters_.front();
-                    async_waiters_.pop();
-                    if (w && !w->cancelled) {
-                        waiter_to_resume = w;
-                        conn_for_waiter = std::move(conn);
-                        break;
-                    }
-                }
-                if (!waiter_to_resume) {
-                    idle_connections_.push_back(std::move(conn));
-                }
-            }
-            cv_.notify_one();
+            std::lock_guard lock(mutex_);
+            if (closed_ || !conn->is_open()) --total_connections_;
+            else idle_connections_.push_back(std::move(conn));
         }
-
-        if (waiter_to_resume) {
-            waiter_to_resume->result_conn = PooledConnection<Backend>(this->shared_from_this(), std::move(conn_for_waiter));
-            if (waiter_to_resume->executor) {
-                waiter_to_resume->executor->post([h = waiter_to_resume->awaiting_coro]() {
-                    h.resume();
-                });
-            } else {
-                waiter_to_resume->awaiting_coro.resume();
-            }
+        cv_.notify_one();
+        if (conn && conn->is_open()) {
+            try { conn->close(); } catch (...) {}
         }
     }
 
 private:
+    template <bool WithContext, typename Func,
+              typename Arg = std::conditional_t<WithContext, DbContext<Backend>, IConnection>>
+    static auto with_lease_async(Task<PooledConnection<Backend>> task, Func fn)
+        -> Task<std::decay_t<std::invoke_result_t<Func&, Arg&>>> {
+        auto lease = co_await task;
+        if constexpr (WithContext) {
+            auto ctx = lease.get_context();
+            co_return fn(ctx);
+        } else {
+            co_return fn(*lease);
+        }
+    }
+
     ConnectionPool(std::string connection_string, PoolConfig config)
         : connection_string_(std::move(connection_string)),
           config_(config) {
@@ -432,9 +289,8 @@ private:
     std::string connection_string_;
     PoolConfig config_;
     mutable std::mutex mutex_;
-    std::condition_variable cv_;
+    std::condition_variable_any cv_;
     std::vector<std::unique_ptr<IConnection>> idle_connections_;
-    std::queue<AsyncWaiter*> async_waiters_;
     size_t total_connections_ = 0;
     bool closed_ = false;
 };
