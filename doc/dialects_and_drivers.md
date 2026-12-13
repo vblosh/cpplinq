@@ -2,6 +2,8 @@
 
 `cpplinq` provides uniform cross-database abstractions across SQLite, PostgreSQL, MySQL / MariaDB, Microsoft SQL Server, Oracle Database, and IBM Informix.
 
+The `CPPLINQ_ENABLE_*` CMake options select the drivers to build. Each defaults to `ON`. PostgreSQL links against libpq, MySQL links against libmariadb or libmysqlclient, and SQL Server, Oracle, and Informix use ODBC.
+
 ---
 
 ## 1. Supported Backends
@@ -9,7 +11,7 @@
 ### 1.1 SQLite
 - **Backend Tag**: `cpplinq::sqlite`
 - **Connection String**: File path (e.g. `"app.db"`) or in-memory (`":memory:"`).
-- **Features**: Embedded WAL mode, thread-safe access, automatic schema generation (`AUTOINCREMENT`).
+- **Features**: SQLite requests WAL mode for file-backed databases and supports automatic schema generation with `AUTOINCREMENT`. Shared access to one connection depends on SQLite's threading configuration.
 
 ```cpp
 auto db = cpplinq::connect<cpplinq::sqlite>("test.db");
@@ -17,20 +19,21 @@ auto db = cpplinq::connect<cpplinq::sqlite>("test.db");
 
 ### 1.2 PostgreSQL
 - **Backend Tag**: `cpplinq::postgres`
-- **Connection String**: ODBC DSN (e.g. `"PostgreSQL35W"` or standard connection strings).
-- **Features**: Dollar-sign parameter binding (`$1`, `$2`), `RETURNING id`, `INTERVAL` date arithmetic, `EXTRACT` functions.
+- **Connection String**: A libpq URI or a string such as `host=localhost dbname=cppdb user=cppdb`. The driver also parses semicolon-separated ODBC-style keys such as `Server`, `Database`, `Uid`, and `Pwd`. A bare DSN triggers the libpq environment or localhost fallback.
+- **Features**: The prepared-statement driver translates `?` placeholders to `$1`, `$2`, and so on. The dialect supports `RETURNING id`, `INTERVAL` date arithmetic, and `EXTRACT`.
 
 ```cpp
-auto db = cpplinq::connect<cpplinq::postgres>("Driver={PostgreSQL Unicode};Server=localhost;Port=5432;Database=cppdb;Uid=cppdb;Pwd=password;");
+auto db = cpplinq::connect<cpplinq::postgres>(
+    "host=localhost port=5432 dbname=cppdb user=cppdb password=secret");
 ```
 
 ### 1.3 MySQL / MariaDB
 - **Backend Tag**: `cpplinq::mysql` (or alias `cpplinq::mariadb`)
-- **Connection String**: ODBC connection string or DSN (e.g. `"MySQLDSN"` or `"Driver={MySQL ODBC 8.0 Unicode Driver};Server=localhost;Port=3306;Database=cppdb;Uid=root;Pwd=secret;"`).
+- **Connection String**: A `mysql://` or `mariadb://` URI, or semicolon-separated keys such as `host`, `port`, `database`, `user`, and `password`. A bare DSN triggers the native client environment or localhost fallback.
 - **Features**: Backtick identifier quoting (`` `table`.`column` ``), `ON DUPLICATE KEY UPDATE` upsert syntax, `LAST_INSERT_ID()` auto-increment retrieval, `DATE_ADD` with `INTERVAL`.
 
 ```cpp
-auto db = cpplinq::connect<cpplinq::mysql>("MySQLDSN");
+auto db = cpplinq::connect<cpplinq::mysql>("mysql://cppdb:secret@localhost:3306/cppdb");
 ```
 
 ### 1.4 Microsoft SQL Server
@@ -62,25 +65,25 @@ auto db = cpplinq::connect<cpplinq::informix>("InformixDSN");
 
 ---
 
-## 2. Environment Variables & Fallback Discovery for Integration Tests
+## 2. Environment Variables for Integration Tests
 
-The integration test suites automatically discover connections via environment variables with fallback candidates:
+When invoked directly, each integration test executable reads the first nonempty value in its row. The shared fixture skips tests if configuration is missing, the connection fails, or test table setup fails.
 
-| Environment Variable | Target Database | Default Fallbacks Checked | Example Values |
-|---|---|---|---|
-| `CPPLINQ_SQLITE_ODBC` / `CPPDB_SQLITE_ODBC` | SQLite | `SQLite3`, `/tmp/cppdb.sqlite` | `"SQLite3"` or `"Driver={SQLite3};Database=/tmp/cppdb.sqlite;"` |
-| `CPPLINQ_POSTGRES_ODBC` / `CPPDB_POSTGRES_ODBC` | PostgreSQL | `PostgreSQL35W`, `PostgreSQL Unicode`, localhost:5432 | `"PostgreSQL35W"` or `"Driver={PostgreSQL Unicode};Server=localhost;Database=cppdb;Uid=postgres;Pwd=secret;"` |
-| `CPPLINQ_MYSQL_ODBC` / `CPPDB_MYSQL_ODBC` | MySQL / MariaDB | `MySQLtestdb`, `MySQLDSN`, localhost:3306 | `"MySQLtestdb"` or `"Driver={MySQL ODBC 8.0 Unicode Driver};Server=localhost;Database=cppdb;Uid=root;Pwd=secret;"` |
-| `CPPLINQ_MSSQL_ODBC` / `CPPDB_MSSQL_ODBC` | Microsoft SQL Server | `(localdb)\MSSQLLocalDB`, `MSQLLocalDB`, `MSSQLLocalDB` | `"MSSQLLocalDB"` or `"Driver={ODBC Driver 18 for SQL Server};Server=(localdb)\MSSQLLocalDB;Database=master;Trusted_Connection=yes;"` |
-| `CPPLINQ_ORACLE_ODBC` / `CPPDB_ORACLE_ODBC` | Oracle Database | `OracleDSN`, `Oracle in OraDB23Home1`, 127.0.0.1:1521 | `"OracleDSN"` or `"Driver={Oracle in OraDB23Home1};Dbq=127.0.0.1:1521/FREEPDB1;Uid=cppdb;Pwd=cppdb_password;"` |
-| `CPPLINQ_INFORMIX_ODBC` / `CPPDB_INFORMIX_ODBC` | IBM Informix | `InformixDSN`, `informix_odbc`, localhost:9088 | `"InformixDSN"` or `"Driver={IBM INFORMIX ODBC DRIVER (64-bit)};Server=informix;Database=testdb;Host=localhost;Service=9088;Uid=informix;Pwd=in4mix;"` |
+| Target database | Variables read by the test executable, in order |
+|---|---|
+| SQLite | Uses `:memory:` |
+| PostgreSQL | `CPPLINQ_POSTGRES_LIBPQ`, `CPPLINQ_POSTGRES_ODBC` |
+| MySQL / MariaDB | `CPPLINQ_MYSQL_CLIENT`, `CPPLINQ_MYSQL_ODBC` |
+| Microsoft SQL Server | `CPPLINQ_MSSQL_ODBC` |
+| Oracle Database | `CPPLINQ_ORACLE_ODBC`, `CPPDB_ORACLE_ODBC` |
+| IBM Informix | `CPPLINQ_INFORMIX_ODBC`, `CPPDB_INFORMIX_ODBC` |
 
-If neither the environment variable nor any local fallback connection can be reached, the test suite outputs `[SKIPPED] <reason>` and calls `GTEST_SKIP()`.
+Both integration runners accept `CPPDB_<BACKEND>_ODBC` as a fallback for `CPPLINQ_<BACKEND>_ODBC` before using their defaults. An explicit connection argument takes precedence over environment variables. Without an explicit argument, PostgreSQL and MySQL prefer the native variables listed above. Here, `<BACKEND>` is the uppercase variable suffix such as `POSTGRES`, `MYSQL`, or `INFORMIX`.
 
 ---
 
 ## 3. GitHub Actions CI Configuration
 
-The GitHub Actions workflow runs testing across Linux and Windows with sanitizers (ASan & UBSan) and live database containers:
+The Linux jobs run Clang Release and GCC Debug with sanitizers. They run the SQLite, PostgreSQL, MySQL, and SQL Server integration suites through the Bash runner. Service containers provide PostgreSQL, MySQL, and SQL Server.
 
-```
+The Windows job runs MSVC Release and uses the PowerShell runner for SQLite and SQL Server LocalDB. Both jobs use CTest for unit and query-builder suites. Supply your own Oracle or Informix database when running those integration suites locally.

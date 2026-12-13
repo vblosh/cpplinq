@@ -222,6 +222,24 @@ function Invoke-DockerComposeUp([string]$serviceName) {
     return $false
 }
 
+function Resolve-ConnectionOverride([string]$override, [string]$backend) {
+    if ($override) {
+        return $override
+    }
+    $primary = [Environment]::GetEnvironmentVariable("CPPLINQ_${backend}_ODBC")
+    if ($primary) {
+        return $primary
+    }
+    return [Environment]::GetEnvironmentVariable("CPPDB_${backend}_ODBC")
+}
+
+if ($PostgresConn) {
+    Remove-Item Env:CPPLINQ_POSTGRES_LIBPQ -ErrorAction SilentlyContinue
+}
+if ($MysqlConn) {
+    Remove-Item Env:CPPLINQ_MYSQL_CLIENT -ErrorAction SilentlyContinue
+}
+
 # -----------------------------------------------------------------------------
 # 1. Environment & Driver Verification
 # -----------------------------------------------------------------------------
@@ -286,10 +304,11 @@ Write-Info "Detected SQLite ODBC Driver     : $(if ($sqliteDriver) { $sqliteDriv
 if ($Database -in @("All", "MSSQL")) {
     Write-Step "Setting up Microsoft SQL Server Source"
 
+    $MssqlConn = Resolve-ConnectionOverride $MssqlConn "MSSQL"
     if ($MssqlConn) {
         $env:CPPLINQ_MSSQL_ODBC = $MssqlConn
         $env:CPPDB_MSSQL_ODBC = $MssqlConn
-        Write-Success "Using custom MSSQL connection string: $env:CPPLINQ_MSSQL_ODBC"
+        Write-Success "Using configured MSSQL connection string."
     } else {
         $driver = if ($mssqlDriver) { $mssqlDriver } else { "ODBC Driver 18 for SQL Server" }
         $mssqlConfigured = $false
@@ -304,7 +323,7 @@ if ($Database -in @("All", "MSSQL")) {
                     $trustCert = if ($driver -match "ODBC Driver 18") { "TrustServerCertificate=yes;" } else { "" }
                     $env:CPPLINQ_MSSQL_ODBC = "Driver={$driver};Server=(localdb)\MSSQLLocalDB;Database=tempdb;Trusted_Connection=yes;$trustCert"
                     $env:CPPDB_MSSQL_ODBC = $env:CPPLINQ_MSSQL_ODBC
-                    Write-Success "SQL Server LocalDB is ready. Connection: $env:CPPLINQ_MSSQL_ODBC"
+                    Write-Success "SQL Server LocalDB is ready."
                     $mssqlConfigured = $true
                 } catch {
                     Write-Warn "Could not start MSSQLLocalDB: $_"
@@ -314,7 +333,7 @@ if ($Database -in @("All", "MSSQL")) {
                 $trustCert = if ($driver -match "ODBC Driver 18") { "TrustServerCertificate=yes;" } else { "" }
                 $env:CPPLINQ_MSSQL_ODBC = "Driver={$driver};Server=127.0.0.1,1433;Database=master;Uid=sa;Pwd=Password123!;$trustCert"
                 $env:CPPDB_MSSQL_ODBC = $env:CPPLINQ_MSSQL_ODBC
-                Write-Success "SQL Server service is ready. Connection: $env:CPPLINQ_MSSQL_ODBC"
+                Write-Success "SQL Server service is ready."
                 $mssqlConfigured = $true
             }
         }
@@ -336,7 +355,7 @@ if ($Database -in @("All", "MSSQL")) {
                     $trustCert = if ($driver -match "ODBC Driver 18") { "TrustServerCertificate=yes;" } else { "" }
                     $env:CPPLINQ_MSSQL_ODBC = "Driver={$driver};Server=127.0.0.1,1433;Database=master;Uid=sa;Pwd=Password123!;$trustCert"
                     $env:CPPDB_MSSQL_ODBC = $env:CPPLINQ_MSSQL_ODBC
-                    Write-Success "MSSQL Docker container is ready. Connection: $env:CPPLINQ_MSSQL_ODBC"
+                    Write-Success "MSSQL Docker container is ready."
                     $mssqlConfigured = $true
                 } else {
                     Write-Warn "Timed out waiting for MSSQL container port 1433."
@@ -358,10 +377,13 @@ if ($Database -in @("All", "MSSQL")) {
 if ($Database -in @("All", "PostgreSQL")) {
     Write-Step "Setting up PostgreSQL Source"
 
+    $PostgresConn = Resolve-ConnectionOverride $PostgresConn "POSTGRES"
     if ($PostgresConn) {
         $env:CPPLINQ_POSTGRES_ODBC = $PostgresConn
         $env:CPPDB_POSTGRES_ODBC = $PostgresConn
-        Write-Success "Using custom PostgreSQL connection string: $env:CPPLINQ_POSTGRES_ODBC"
+        Write-Success "Using configured PostgreSQL connection string."
+    } elseif ($env:CPPLINQ_POSTGRES_LIBPQ) {
+        Write-Success "Using configured PostgreSQL connection string."
     } else {
         $driver = if ($postgresDriver) { $postgresDriver } else { "PostgreSQL Unicode(x64)" }
         $pgConfigured = $false
@@ -377,13 +399,13 @@ if ($Database -in @("All", "PostgreSQL")) {
             if ($existingDsn) {
                 $env:CPPLINQ_POSTGRES_ODBC = "DSN=PostgreSQL35W;"
                 $env:CPPDB_POSTGRES_ODBC = $env:CPPLINQ_POSTGRES_ODBC
-                Write-Success "PostgreSQL configured using DSN: $env:CPPLINQ_POSTGRES_ODBC"
+                Write-Success "PostgreSQL configured using a DSN."
                 $pgConfigured = $true
             } elseif (Test-PortOpen "localhost" 5432) {
                 Write-Info "Detected local PostgreSQL instance on port 5432."
                 $env:CPPLINQ_POSTGRES_ODBC = "Driver={$driver};Server=localhost;Port=5432;Database=cppdb;Uid=cppdb;Pwd=cppdb_password;"
                 $env:CPPDB_POSTGRES_ODBC = $env:CPPLINQ_POSTGRES_ODBC
-                Write-Success "PostgreSQL service is ready. Connection: $env:CPPLINQ_POSTGRES_ODBC"
+                Write-Success "PostgreSQL service is ready."
                 $pgConfigured = $true
             }
         }
@@ -411,7 +433,7 @@ if ($Database -in @("All", "PostgreSQL")) {
 
                     $env:CPPLINQ_POSTGRES_ODBC = "Driver={$driver};Server=127.0.0.1;Port=5432;Database=cppdb;Uid=cppdb;Pwd=cppdb_password;"
                     $env:CPPDB_POSTGRES_ODBC = $env:CPPLINQ_POSTGRES_ODBC
-                    Write-Success "PostgreSQL Docker container is ready. Connection: $env:CPPLINQ_POSTGRES_ODBC"
+                    Write-Success "PostgreSQL Docker container is ready."
                     $pgConfigured = $true
                 } else {
                     Write-Warn "Timed out waiting for PostgreSQL container port 5432."
@@ -433,10 +455,13 @@ if ($Database -in @("All", "PostgreSQL")) {
 if ($Database -in @("All", "MySQL")) {
     Write-Step "Setting up MySQL / MariaDB Source"
 
+    $MysqlConn = Resolve-ConnectionOverride $MysqlConn "MYSQL"
     if ($MysqlConn) {
         $env:CPPLINQ_MYSQL_ODBC = $MysqlConn
         $env:CPPDB_MYSQL_ODBC = $MysqlConn
-        Write-Success "Using custom MySQL connection string: $env:CPPLINQ_MYSQL_ODBC"
+        Write-Success "Using configured MySQL connection string."
+    } elseif ($env:CPPLINQ_MYSQL_CLIENT) {
+        Write-Success "Using configured MySQL connection string."
     } else {
         $driver = if ($mysqlDriver) { $mysqlDriver } else { "MySQL ODBC 8.0 Unicode Driver" }
         $mysqlConfigured = $false
@@ -452,13 +477,13 @@ if ($Database -in @("All", "MySQL")) {
             if ($existingDsn) {
                 $env:CPPLINQ_MYSQL_ODBC = "DSN=MySQLtestdb;"
                 $env:CPPDB_MYSQL_ODBC = $env:CPPLINQ_MYSQL_ODBC
-                Write-Success "MySQL configured using DSN: $env:CPPLINQ_MYSQL_ODBC"
+                Write-Success "MySQL configured using a DSN."
                 $mysqlConfigured = $true
             } elseif (Test-PortOpen "localhost" 3306) {
                 Write-Info "Detected local MySQL instance on port 3306."
                 $env:CPPLINQ_MYSQL_ODBC = "Driver={$driver};Server=127.0.0.1;Port=3306;Database=cppdb;Uid=cppdb;Pwd=cppdb_password;"
                 $env:CPPDB_MYSQL_ODBC = $env:CPPLINQ_MYSQL_ODBC
-                Write-Success "MySQL service is ready. Connection: $env:CPPLINQ_MYSQL_ODBC"
+                Write-Success "MySQL service is ready."
                 $mysqlConfigured = $true
             }
         }
@@ -486,7 +511,7 @@ if ($Database -in @("All", "MySQL")) {
 
                     $env:CPPLINQ_MYSQL_ODBC = "Driver={$driver};Server=127.0.0.1;Port=3306;Database=cppdb;Uid=cppdb;Pwd=cppdb_password;"
                     $env:CPPDB_MYSQL_ODBC = $env:CPPLINQ_MYSQL_ODBC
-                    Write-Success "MySQL Docker container is ready. Connection: $env:CPPLINQ_MYSQL_ODBC"
+                    Write-Success "MySQL Docker container is ready."
                     $mysqlConfigured = $true
                 } else {
                     Write-Warn "Timed out waiting for MySQL container port 3306."
@@ -508,10 +533,11 @@ if ($Database -in @("All", "MySQL")) {
 if ($Database -in @("All", "Oracle")) {
     Write-Step "Setting up Oracle Database Source"
 
+    $OracleConn = Resolve-ConnectionOverride $OracleConn "ORACLE"
     if ($OracleConn) {
         $env:CPPLINQ_ORACLE_ODBC = $OracleConn
         $env:CPPDB_ORACLE_ODBC = $OracleConn
-        Write-Success "Using custom Oracle connection string: $env:CPPLINQ_ORACLE_ODBC"
+        Write-Success "Using configured Oracle connection string."
     } else {
         $driver = if ($oracleDriver) { $oracleDriver } else { "Oracle in OraDB23Home1" }
         $oracleConfigured = $false
@@ -522,13 +548,13 @@ if ($Database -in @("All", "Oracle")) {
             if ($existingDsn) {
                 $env:CPPLINQ_ORACLE_ODBC = "DSN=OracleDSN;"
                 $env:CPPDB_ORACLE_ODBC = $env:CPPLINQ_ORACLE_ODBC
-                Write-Success "Oracle configured using DSN: $env:CPPLINQ_ORACLE_ODBC"
+                Write-Success "Oracle configured using a DSN."
                 $oracleConfigured = $true
             } elseif (Test-PortOpen "localhost" 1521) {
                 Write-Info "Detected Oracle instance on port 1521."
                 $env:CPPLINQ_ORACLE_ODBC = "Driver={$driver};Dbq=127.0.0.1:1521/FREEPDB1;Uid=cppdb;Pwd=cppdb_password;"
                 $env:CPPDB_ORACLE_ODBC = $env:CPPLINQ_ORACLE_ODBC
-                Write-Success "Oracle service is ready. Connection: $env:CPPLINQ_ORACLE_ODBC"
+                Write-Success "Oracle service is ready."
                 $oracleConfigured = $true
             }
         }
@@ -550,7 +576,7 @@ if ($Database -in @("All", "Oracle")) {
                     Start-Sleep -Seconds 2
                     $env:CPPLINQ_ORACLE_ODBC = "Driver={$driver};Dbq=127.0.0.1:1521/FREEPDB1;Uid=cppdb;Pwd=cppdb_password;"
                     $env:CPPDB_ORACLE_ODBC = $env:CPPLINQ_ORACLE_ODBC
-                    Write-Success "Oracle Docker container is ready. Connection: $env:CPPLINQ_ORACLE_ODBC"
+                    Write-Success "Oracle Docker container is ready."
                     $oracleConfigured = $true
                 } else {
                     Write-Warn "Timed out waiting for Oracle container port 1521."
@@ -572,10 +598,11 @@ if ($Database -in @("All", "Oracle")) {
 if ($Database -in @("All", "Informix")) {
     Write-Step "Setting up IBM Informix Source"
 
+    $InformixConn = Resolve-ConnectionOverride $InformixConn "INFORMIX"
     if ($InformixConn) {
         $env:CPPLINQ_INFORMIX_ODBC = $InformixConn
         $env:CPPDB_INFORMIX_ODBC = $InformixConn
-        Write-Success "Using custom Informix connection string: $env:CPPLINQ_INFORMIX_ODBC"
+        Write-Success "Using configured Informix connection string."
     } else {
         $driver = if ($informixDriver) { $informixDriver } else { "IBM INFORMIX ODBC DRIVER (64-bit)" }
         $informixConfigured = $false
@@ -586,13 +613,13 @@ if ($Database -in @("All", "Informix")) {
             if ($existingDsn) {
                 $env:CPPLINQ_INFORMIX_ODBC = "DSN=InformixDSN;"
                 $env:CPPDB_INFORMIX_ODBC = $env:CPPLINQ_INFORMIX_ODBC
-                Write-Success "Informix configured using DSN: $env:CPPLINQ_INFORMIX_ODBC"
+                Write-Success "Informix configured using a DSN."
                 $informixConfigured = $true
             } elseif (Test-PortOpen "localhost" 9088) {
                 Write-Info "Detected Informix instance on port 9088."
                 $env:CPPLINQ_INFORMIX_ODBC = "Driver={$driver};Server=informix;Database=testdb;Host=127.0.0.1;Service=9088;Uid=informix;Pwd=in4mix;"
                 $env:CPPDB_INFORMIX_ODBC = $env:CPPLINQ_INFORMIX_ODBC
-                Write-Success "Informix service is ready. Connection: $env:CPPLINQ_INFORMIX_ODBC"
+                Write-Success "Informix service is ready."
                 $informixConfigured = $true
             }
         }
@@ -621,7 +648,7 @@ if ($Database -in @("All", "Informix")) {
 
                     $env:CPPLINQ_INFORMIX_ODBC = "Driver={$driver};Server=informix;Database=testdb;Host=127.0.0.1;Service=9088;Uid=informix;Pwd=in4mix;"
                     $env:CPPDB_INFORMIX_ODBC = $env:CPPLINQ_INFORMIX_ODBC
-                    Write-Success "Informix Docker container is ready. Connection: $env:CPPLINQ_INFORMIX_ODBC"
+                    Write-Success "Informix Docker container is ready."
                     $informixConfigured = $true
                 } else {
                     Write-Warn "Timed out waiting for Informix container port 9088."
@@ -641,6 +668,7 @@ if ($Database -in @("All", "Informix")) {
 # 6. Setup SQLite
 # -----------------------------------------------------------------------------
 if ($Database -in @("All", "SQLite")) {
+    $SqliteConn = Resolve-ConnectionOverride $SqliteConn "SQLITE"
     if ($SqliteConn) {
         $env:CPPLINQ_SQLITE_ODBC = $SqliteConn
         $env:CPPDB_SQLITE_ODBC = $SqliteConn
@@ -691,21 +719,18 @@ if (-not $SkipBuild) {
         $targets.Add("test_informix_integration")
     }
 
-    # Configure if cache does not exist
-    $cacheFile = Join-Path $fullBuildDir "CMakeCache.txt"
-    if (-not (Test-Path $cacheFile)) {
-        Write-Info "Configuring CMake project in $BuildDir..."
-        & $cmake -S $ProjectRoot -B $fullBuildDir `
-            -DCPPLINQ_BUILD_TESTS=ON `
-            -DCPPLINQ_ENABLE_SQLITE=ON `
-            -DCPPLINQ_ENABLE_MSSQL=ON `
-            -DCPPLINQ_ENABLE_POSTGRES=ON `
-            -DCPPLINQ_ENABLE_MYSQL=ON `
-            -DCPPLINQ_ENABLE_ORACLE=ON `
-            -DCPPLINQ_ENABLE_INFORMIX=ON
-        if ($LASTEXITCODE -ne 0) {
-            throw "CMake configuration failed."
-        }
+    Write-Info "Configuring CMake project in $BuildDir..."
+    & $cmake -S $ProjectRoot -B $fullBuildDir `
+        "-DCMAKE_BUILD_TYPE=$BuildType" `
+        -DCPPLINQ_BUILD_TESTS=ON `
+        -DCPPLINQ_ENABLE_SQLITE=ON `
+        -DCPPLINQ_ENABLE_MSSQL=ON `
+        -DCPPLINQ_ENABLE_POSTGRES=ON `
+        -DCPPLINQ_ENABLE_MYSQL=ON `
+        -DCPPLINQ_ENABLE_ORACLE=ON `
+        -DCPPLINQ_ENABLE_INFORMIX=ON
+    if ($LASTEXITCODE -ne 0) {
+        throw "CMake configuration failed."
     }
 
     $targetArgs = [System.Collections.Generic.List[string]]::new()
@@ -762,13 +787,29 @@ function Run-SingleTest([string]$exeName, [string]$label) {
 
     Write-Host "`n>> Running $label ($exePath)..." -ForegroundColor Magenta
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    & $exePath
+    $testOutput = @()
+    $PSNativeCommandUseErrorActionPreference = $false
+    & $exePath --gtest_color=no --gtest_brief=0 | Tee-Object -Variable testOutput | Out-Host
     $exitCode = $LASTEXITCODE
     $sw.Stop()
 
     $duration = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
-    $status = if ($exitCode -eq 0) { "PASSED" } else { "FAILED" }
-    if ($exitCode -ne 0) {
+    $status = if ($exitCode -ne 0) {
+        "FAILED"
+    } else {
+        $passedSummary = @($testOutput) -match '^\[  PASSED  \] ([0-9]+) tests?\.$' | Select-Object -Last 1
+        $skipped = @($testOutput) -match '^\[  SKIPPED \] [1-9][0-9]* tests?, listed below:$'
+        if ($passedSummary -notmatch '^\[  PASSED  \] ([0-9]+) tests?\.$') {
+            "NO_RESULTS"
+        } elseif ($skipped) {
+            if ($Matches[1] -eq '0') { "SKIPPED" } else { "PARTIAL" }
+        } elseif ($Matches[1] -eq '0') {
+            "NO_TESTS"
+        } else {
+            "PASSED"
+        }
+    }
+    if ($status -ne "PASSED") {
         $script:allPassed = $false
     }
 
@@ -827,6 +868,6 @@ if ($allPassed) {
     Write-Success "ALL INTEGRATION TESTS PASSED!"
     exit 0
 } else {
-    Write-Err "SOME INTEGRATION TESTS FAILED!"
+    Write-Err "INTEGRATION TEST RUN INCOMPLETE OR FAILED"
     exit 1
 }

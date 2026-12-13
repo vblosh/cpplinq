@@ -6,7 +6,7 @@ This document details the asynchronous architecture, C++20 coroutine engine, thr
 
 ## 1. Architecture Overview
 
-`cpplinq` provides full-stack asynchronous database querying built on standard C++20 coroutines (`Task<T>`) and an extensible executor model (`IAsyncExecutor`).
+`cpplinq` wraps synchronous driver calls in C++20 coroutines (`Task<T>`). Query and CRUD coroutines schedule database work on an `IAsyncExecutor`. A driver call can block the thread that executes it.
 
 ```
                               ┌───────────────────────────┐
@@ -24,29 +24,20 @@ This document details the asynchronous architecture, C++20 coroutine engine, thr
                               │      IAsyncExecutor       │
                               │   (DefaultThreadPool /    │
                               │    Boost.ASIO / libuv)    │
-                              └───────┬───────────┬───────┘
-                                      │           │
-                     Worker Execution │           │ Non-blocking Acquire
-                                      │           │
-                        ┌─────────────▼─┐       ┌─▼──────────────────┐
-                        │ Database I/O  │       │   ConnectionPool   │
-                        │ Statement/Step│       │  acquire_async()   │
-                        └───────────────┘       │ (AsyncWaiter Queue)│
-                                                └────────────────────┘
+                              └──────────────┬────────────┘
+                                             │
+                              ┌──────────────▼────────────┐
+                              │  Synchronous driver call │
+                              └───────────────────────────┘
 ```
 
-### Key Design Principles:
-1. **Zero Thread-Blocking in Coroutines**: Non-blocking coroutine suspension via symmetric transfer.
-2. **Pluggable Executor**: Default CPU-scaled worker thread pool (`DefaultThreadPool`) with seamless override per query, per context, or per pool.
-3. **True Async Connection Pool Acquisition**: When all connections are leased, acquiring coroutines suspend asynchronously and are resumed as soon as another connection is returned.
-4. **Prefetched Chunked Async Streaming**: Lazy async stream (`AsyncEntityStream`) prefetches 64 items per async thread hop, eliminating per-row thread dispatch overhead.
-5. **Universal Bridge**: Synchronous codebases can consume any async task using `.get()` / `run_blocking()`, or integrate with legacy thread futures using `.to_future()`.
+The default executor uses a worker thread pool. The coroutine methods on `DbContext` use the context's executor by default. Query builders accept an executor per call, and prepared-query coroutine methods use the default executor. Context, builder, and prepared-statement objects must stay alive until their tasks finish. Keep referenced arguments alive as well and use separate connections for concurrent operations.
 
 ---
 
 ## 2. Asynchronous Queries with `QueryBuilder`
 
-Every terminal operation on `QueryBuilder` has an asynchronous coroutine counterpart returning `Task<T>`:
+Query materialization, scalar aggregates, existence checks, updates, and deletes have coroutine methods returning `Task<T>`.
 
 ```cpp
 #include <cpplinq/cpplinq.hpp>
@@ -86,9 +77,10 @@ Task<void> run_queries(DbContext<sqlite>& db) {
                             .exists_async();
 
     // 6. Asynchronous Update & Delete
+    std::vector<expr::AssignExpr> assignments{users_table["status"] = "active"};
     size_t updated = co_await db.from(users_table)
                                .where(users_table["status"] == "pending")
-                               .update_async({users_table["status"] = "active"});
+                               .update_async(std::move(assignments));
 
     size_t deleted = co_await db.from(users_table)
                                .where(users_table["status"] == "inactive")
@@ -149,15 +141,17 @@ Task<void> run_joins(DbContext<sqlite>& db) {
 Task<void> populate(DbContext<sqlite>& db) {
     co_await db.ensure_table_async(users_table);
 
-    int64_t id = co_await db.insert_async(users_table, User{0, "Alice", 30});
+    const User alice{.name = "Alice", .age = 30};
+    int64_t id = co_await db.insert_async(users_table, alice);
 
     std::vector<User> bulk = {
-        {0, "Bob", 25},
-        {0, "Charlie", 35}
+        {.name = "Bob", .age = 25},
+        {.name = "Charlie", .age = 35}
     };
     co_await db.insert_many_async(users_table, bulk, 50);
 
-    co_await db.delete_many_async(users_table, std::vector<int64_t>{1, 2});
+    const std::vector<int64_t> ids{1, 2};
+    co_await db.delete_many_async(users_table, ids);
 }
 ```
 
@@ -182,7 +176,7 @@ Task<void> run_prepared(DbContext<sqlite>& db) {
     // Prepared command (UPDATE / DELETE)
     auto cmd = db.from(users_table)
                  .where(users_table["name"] == param<std::string>(0))
-                 .prepare_update(std::vector<expr::AssignExpr>{
+                 .prepare_update<std::string, int>(std::vector<expr::AssignExpr>{
                      users_table["age"] = param<int>(1)
                  });
 
@@ -194,10 +188,9 @@ Task<void> run_prepared(DbContext<sqlite>& db) {
 
 ## 6. Asynchronous Connection Pool Acquisition
 
-When acquiring a connection from `ConnectionPool`:
-- If an idle connection is available, acquisition completes **synchronously without suspension** (zero overhead).
-- If the pool is saturated (all connections in use), the calling coroutine **suspends asynchronously** without blocking any OS thread.
-- When another connection is returned via `PooledConnection` destruction or `return_connection()`, waiting coroutines are resumed in FIFO order.
+`acquire_async()` can take an idle connection immediately or open a new connection synchronously when the pool has capacity. At capacity, it queues the coroutine and suspends while waiting for a lease. An open connection returned to the pool is handed to the oldest queued waiter, and the waiter's executor resumes it. Closing the pool completes queued acquisitions with `DbException`.
+
+The `ExecutionOptions` overload checks the stop token before acquisition. A suspended acquisition waits for a connection return or pool closure. The async wait currently has no timer and does not react to a stop request received after queueing.
 
 ```cpp
 Task<void> handle_request(std::shared_ptr<ConnectionPool<sqlite>> pool) {
@@ -209,20 +202,25 @@ Task<void> handle_request(std::shared_ptr<ConnectionPool<sqlite>> pool) {
 } // conn is returned to the pool on scope exit, waking up any suspended acquire_async()
 ```
 
-### Context Scope Helper:
+### Context Scope Helper
+
+`with_context_async()` waits for a lease and invokes an ordinary synchronous callback within that lease. Return materialized data from the callback. A returned reader, stream, or query can outlive the connection lease it depends on.
+
 ```cpp
-Task<void> run_pooled(std::shared_ptr<ConnectionPool<sqlite>> pool) {
-    co_await pool->with_context_async([](auto& ctx) {
-        ctx.from(users_table).where(users_table["id"] == 1).first();
-    });
+std::optional<User> find_first_user(DbContext<sqlite>& ctx) {
+    return ctx.from(users_table).where(users_table["id"] == 1).first();
+}
+
+Task<std::optional<User>> run_pooled(std::shared_ptr<ConnectionPool<sqlite>> pool) {
+    co_return co_await pool->with_context_async(find_first_user);
 }
 ```
 
 ---
 
-## 7. Prefetched Chunked Streaming with `stream_async()`
+## 7. Chunked Streaming with `stream_async()`
 
-`stream_async()` produces an `AsyncEntityStream` or `AsyncRowStream`. Instead of context-switching between threads for every single row, rows are fetched in chunks of 64:
+Query-builder `stream_async()` returns an `AsyncEntityStream`, and `IConnection::stream_async()` returns an `AsyncRowStream`. Creating either stream prepares and executes the query synchronously. An awaited `next()` schedules each refill of up to 64 rows on the executor.
 
 ```cpp
 Task<void> process_large_dataset(DbContext<sqlite>& db) {
@@ -237,21 +235,20 @@ Task<void> process_large_dataset(DbContext<sqlite>& db) {
 }
 ```
 
-- `co_await stream.next()` returns `true` synchronously while consuming from the current 64-item chunk buffer.
-- When the buffer is exhausted, it suspends and offloads the next chunk read to the async executor.
-- Stream can also be drained asynchronously via `co_await stream.to_list_async()`.
+- `next()` can consume a buffered row without an executor hop. Copy the current row or entity if it needs to survive the next advance.
+- An entity stream can be drained into a list with `co_await stream.to_list_async()`. A raw row stream is consumed with `next()`.
+- Keep the connection, and any lease it came from, alive until the stream is destroyed.
 
 ---
 
 ## 8. Cooperative Cancellation & Timeouts
 
-Pass `ExecutionOptions` with a `std::stop_token` and/or timeout to any async operation:
+Coroutine query methods such as `to_list_async()` check `ExecutionOptions::stop_token` on the executor before invoking the synchronous query. The query then runs with its ordinary driver settings. Use `stream_async(options)` to forward timeout and cancellation options to the prepared statement and to check cancellation during chunk reads. Buffered rows may still be delivered until a refill is required.
 
 ```cpp
 Task<void> cancellable_query(DbContext<sqlite>& db, std::stop_token stop_token) {
     ExecutionOptions options;
     options.stop_token = stop_token;
-    options.query_timeout_seconds = 5;
 
     try {
         auto list = co_await db.from(users_table).to_list_async(options);
@@ -270,7 +267,8 @@ For synchronous threads or integration with existing thread pools:
 ### 1. Synchronous `.get()` / `run_blocking()`:
 ```cpp
 // Run coroutine and block calling thread until completion
-Task<size_t> task = db.from(users_table).count_async();
+auto query = db.from(users_table);
+Task<size_t> task = query.count_async();
 size_t count = task.get();
 
 // Or run an async lambda synchronously:
@@ -281,7 +279,8 @@ run_blocking([&]() -> Task<void> {
 
 ### 2. Standard `std::future<T>` Bridge:
 ```cpp
-Task<ChunkedList<User, 64>> task = db.from(users_table).to_list_async();
+auto query = db.from(users_table);
+Task<ChunkedList<User, 64>> task = query.to_list_async();
 std::future<ChunkedList<User, 64>> fut = task.to_future();
 
 // Wait or check status
@@ -295,6 +294,9 @@ auto result = fut.get();
 Implement `IAsyncExecutor` to route database tasks through custom thread pools, Boost.ASIO `io_context`, libuv, or event loops:
 
 ```cpp
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
+
 class AsioExecutor : public IAsyncExecutor {
 public:
     explicit AsioExecutor(boost::asio::io_context& ioc) : ioc_(ioc) {}
@@ -305,7 +307,15 @@ private:
     boost::asio::io_context& ioc_;
 };
 
-// Set on DbContext or pass per query:
+// Run a query on the io_context
+boost::asio::io_context ioc;
 auto my_exec = std::make_shared<AsioExecutor>(ioc);
 auto db = cpplinq::connect<sqlite>(":memory:", my_exec);
+db.ensure_table(users_table);
+auto query = db.from(users_table);
+auto result = query.count_async({}, my_exec).to_future();
+ioc.run();
+auto count = result.get();
 ```
+
+Run the executor while awaiting its tasks. Calls to `.get()` and `run_blocking()` wait on the calling thread, so use them from a thread that is free to wait without preventing the executor from running the task.

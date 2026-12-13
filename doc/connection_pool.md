@@ -41,7 +41,7 @@ Without a pool, under high concurrency (e.g., hundreds of concurrent API request
 1. **`ConnectionPool<Backend>`**:
    The central thread-safe manager maintaining active and idle connection queues, controlling minimum/maximum capacity, and handling thread synchronization.
 2. **`PooledConnection<Backend>`**:
-   An RAII smart handle wrapping an active `IConnection`. When the object goes out of scope, its destructor automatically returns the physical connection to the idle pool.
+   An RAII smart handle wrapping a leased `IConnection`. Its destructor releases the lease back to the pool.
 3. **`PoolConfig`**:
    Configuration struct specifying pool sizing and timeout thresholds.
 
@@ -51,9 +51,9 @@ Without a pool, under high concurrency (e.g., hundreds of concurrent API request
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `min_connections` | `size_t` | `1` | Number of idle connections created and kept alive immediately upon pool initialization. |
+| `min_connections` | `size_t` | `1` | Number of connections the pool attempts to open during initialization. Later connections open on demand. |
 | `max_connections` | `size_t` | `10` | Hard upper bound on total open connections (active + idle). |
-| `acquire_timeout` | `std::chrono::milliseconds` | `5000ms` (5s) | Maximum duration a thread will wait for an available connection before throwing a `DbException`. |
+| `acquire_timeout` | `std::chrono::milliseconds` | `5000ms` (5s) | Timeout for the synchronous wait for pool capacity. Opening a new database connection can take additional time. |
 
 ---
 
@@ -69,19 +69,21 @@ Without a pool, under high concurrency (e.g., hundreds of concurrent API request
     auto users = db.from(users_table).to_list();
     
     // As soon as `conn` goes out of scope, its destructor returns the
-    // physical connection back to the idle queue automatically.
+    // lease to the pool automatically.
 }
 ```
 
 Even if an exception is thrown inside the block, C++ stack unwinding guarantees that the connection is cleanly returned to the pool without leaking.
 
 ### 4.2 Dynamic Sizing & Thread Synchronization
-- **Idle Reuse**: If an idle connection is available in `idle_connections_`, `acquire()` returns it immediately with sub-microsecond latency.
+- **Idle reuse** leases an available connection without opening a new one.
 - **Dynamic Expansion**: If all idle connections are leased but `total_connections_ < max_connections`, a new connection is spawned on-demand.
 - **Wait with Condition Variable**: If all `max_connections` are currently active, acquiring threads safely sleep on `std::condition_variable` until another thread releases a connection or the timeout expires.
 
-### 4.3 Health Check & Auto-Recovery
-Before returning a connection to a caller, the pool validates `conn->is_open()`. If a connection was dropped due to a server restart or network interruption, it is discarded and replaced with a healthy instance automatically.
+### 4.3 Connection Check on Return
+When a lease is returned, the pool checks `conn->is_open()` and discards closed connections. It reuses idle connections as-is and can open a replacement on a later acquisition. The check relies on the driver's connection state, which may lag a network or server failure.
+
+The context returned by `get_context()` borrows the leased connection. Keep the lease alive while using the context, queries, or readers based on it. For coroutine acquisition, see the [asynchronous operations guide](async_operations.md#6-asynchronous-connection-pool-acquisition).
 
 ---
 
@@ -115,12 +117,14 @@ inline const auto users_table = table<User>(
 int main() {
     // 1. Configure pool
     PoolConfig config;
-    config.min_connections = 2;               // Keep 2 pre-warmed idle connections
+    config.min_connections = 2;               // Open up to 2 connections at startup
     config.max_connections = 8;               // Scale up to 8 concurrent connections
     config.acquire_timeout = std::chrono::seconds(3); // 3-second timeout
 
-    // 2. Instantiate the pool (works with sqlite, postgres, mssql, mysql)
-    auto pool = ConnectionPool<mysql>::create("MySQLtestdb", config);
+    // 2. Open a pool for an existing MySQL database
+    auto pool = ConnectionPool<mysql>::create(
+        "host=127.0.0.1;port=3306;database=cppdb;user=cppdb;password=cppdb_password",
+        config);
 
     // 3. Initialize schema using a leased connection
     {
@@ -159,7 +163,7 @@ int main() {
     // 6. Inspect pool metrics
     std::cout << "Active: " << pool->active_count() 
               << ", Idle: " << pool->idle_count() 
-              << ", Total: " << pool->total_count() << "\n";
+              << ", Total: " << pool->size() << "\n";
 
     return 0;
 }
@@ -172,6 +176,4 @@ int main() {
 1. **Keep Lease Durations Short**: Only hold a `PooledConnection` while actively querying. Do not perform long-running CPU calculations, file I/O, or external network requests while holding a connection lease.
 2. **Handle Exceptions Gracefully**: Catch `DbException` around `pool->acquire()` to detect when database connection limits or timeouts have been reached.
 3. **Transaction Boundaries**: If using `db.begin_transaction()`, always commit or rollback within the scope of the same `PooledConnection` before letting it return to the pool.
-4. **Pool Sizing Guideline**:
-   $$\text{Optimal Pool Size} = 2 \times \text{CPU Cores} + \text{Effective Spindle / SSD Count}$$
-   Over-allocating connections beyond database server capacity leads to thread scheduling contention and decreased overall throughput.
+4. **Pool sizing** depends on the database's connection budget and the application's workload. Measure throughput and time spent waiting for leases when tuning `max_connections`.

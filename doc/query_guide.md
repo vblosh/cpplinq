@@ -131,10 +131,10 @@ auto distinct_users = db.from(users_table)
 
 | Method | Return Type | Description |
 |---|---|---|
-| `.to_list()` | `ChunkedList<Entity, 64>` | Executes query and returns all matching entities zero-copy |
-| `.stream()` | `EntityStream<Entity>` | Returns lazy C++20 input range for zero-heap streaming |
-| `.first()` | `std::optional<Entity>` | Executes query with `LIMIT 1` and returns the first entity, or `std::nullopt` |
-| `.count()` | `size_t` | Executes `SELECT COUNT(*)` |
+| `.to_list()` | `ChunkedList<Entity, 64>` | Maps results directly into entities stored in chunks |
+| `.stream()` | `EntityStream<Entity, Mapper>` | Executes the query and returns a move-only stream for single-pass iteration |
+| `.first()` | `std::optional<Entity>` | Sets the builder's row limit to 1 and returns the first entity, or `std::nullopt` |
+| `.count()` | `size_t` | On a single-table query, counts rows matching the `WHERE` clause before pagination |
 | `.count_distinct(col)` | `size_t` | Executes `SELECT COUNT(DISTINCT col)` |
 | `.sum(col)` | `std::optional<double>` | Executes `SELECT SUM(col)` |
 | `.avg(col)` | `std::optional<double>` | Executes `SELECT AVG(col)` |
@@ -143,8 +143,10 @@ auto distinct_users = db.from(users_table)
 | `.update({...})` | `size_t` | Executes parameterized `UPDATE` and returns affected row count |
 | `.remove()` | `size_t` | Executes parameterized `DELETE` and returns affected row count |
 | `.prepare<Params...>()` | `PreparedQuery<Entity, ...>` | Compiles query once to a reusable prepared statement |
-| `.prepare_update({...})` | `PreparedCommand<Params...>` | Compiles UPDATE statement once for reuse with parameters |
-| `.prepare_remove()` | `PreparedCommand<Params...>` | Compiles DELETE statement once for reuse with parameters |
+| `.prepare_update<Params...>({...})` | `PreparedCommand<Params...>` | Compiles UPDATE statement once for reuse with parameters |
+| `.prepare_remove<Params...>()` | `PreparedCommand<Params...>` | Compiles DELETE statement once for reuse with parameters |
+
+Use range-based `for` to consume a stream. See [materialization](materialization.md) for buffering, ownership, and lifetime details.
 
 ---
 
@@ -163,7 +165,7 @@ auto find_users = db.from(users_table)
                     .order_by(users_table["age"].asc())
                     .prepare<int, std::string>();
 
-// 2. Reuse repeatedly with zero query re-parsing overhead:
+// 2. Reuse the prepared statement:
 auto seniors = find_users.execute(30, "Engineering");
 auto juniors = find_users.execute(21, "Sales");
 
@@ -180,7 +182,9 @@ for (const auto& user : find_users.stream(25, "Design")) {
 // Reusable UPDATE
 auto update_age = db.from(users_table)
                     .where(users_table["name"] == cpplinq::param<std::string>(0))
-                    .prepare_update({ users_table["age"] = cpplinq::param<int>(1) });
+                    .prepare_update<std::string, int>({
+                        users_table["age"] = cpplinq::param<int>(1)
+                    });
 
 update_age.execute("Alice", 31);
 update_age.execute("Bob", 26);
@@ -188,7 +192,7 @@ update_age.execute("Bob", 26);
 // Reusable DELETE
 auto delete_user = db.from(users_table)
                      .where(users_table["name"] == cpplinq::param<std::string>(0))
-                     .prepare_remove();
+                     .prepare_remove<std::string>();
 
 delete_user.execute("Alice");
 ```
@@ -200,9 +204,14 @@ When working directly with driver connections:
 auto stmt = conn.prepare("SELECT \"name\", \"age\" FROM \"users\" WHERE \"age\" >= ?");
 
 stmt->bind(0, int64_t(20));
-auto reader1 = stmt->execute_query();
+{
+    auto reader = stmt->execute_query();
+    while (reader->next()) {
+        std::cout << reader->get_string(0) << "\n";
+    }
+}
 
-// Reset and re-bind for next query:
+// Reset after releasing the first result:
 stmt->reset();
 stmt->bind(0, int64_t(30));
 auto reader2 = stmt->execute_query();

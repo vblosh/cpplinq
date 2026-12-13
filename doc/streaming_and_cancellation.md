@@ -20,7 +20,7 @@ This document details the streaming range engine, execution options with timeout
                                                 │
                                   ┌─────────────▼─────────────┐
                                   │   RowStream / EntityStream│
-                                  │    (C++20 Input Range)    │
+                                  │   Single-pass iteration  │
                                   └───────┬───────────┬───────┘
                                           │           │
                      lazy row pull (next) │           │ on stop_token.stop_requested()
@@ -33,8 +33,8 @@ This document details the streaming range engine, execution options with timeout
                                                     └─┬──────────────────┘
                                                       │
                                             ┌─────────▼──────────────┐
-                                            │  operation_cancelled   │
-                                            │  (or unsupported_feat) │
+                                            │   OperationCancelled  │
+                                            │   or driver error     │
                                             └────────────────────────┘
 ```
 
@@ -42,7 +42,9 @@ This document details the streaming range engine, execution options with timeout
 
 ## 2. Streaming with `RowStream` & `EntityStream`
 
-Instead of materializing millions of rows into a `std::vector`, `connection.stream()` and `query_builder.stream()` return move-only, single-pass C++20 input ranges. The prepared statement and cursor reader remain alive while rows are lazily consumed one-by-one.
+`IConnection::stream()` and `QueryBuilder::stream()` execute the query when called. They return move-only streams for single-pass consumption with range-based `for`. The reader stays alive while the loop consumes one row at a time. PostgreSQL and MySQL can buffer the complete result in the driver before the first iteration.
+
+Keep the connection open until the stream is destroyed. When using a prepared query's `stream()` method, keep that prepared query alive too. Copy each current row or entity if it needs to survive the next advance. Use a standard container for pipelines that require `std::views`.
 
 ### 2.1 Raw SQL Streaming
 
@@ -51,7 +53,7 @@ Instead of materializing millions of rows into a `std::vector`, `connection.stre
 
 using namespace cpplinq;
 
-execution_options options;
+ExecutionOptions options;
 options.query_timeout_seconds = 30;
 
 for (const auto& row : db.connection().stream(
@@ -59,7 +61,7 @@ for (const auto& row : db.connection().stream(
     int64_t id = row.get_int64(0);
     std::string name = row.get_string(1);
     double balance = row.get_double(2);
-    // Process row immediately without caching entire result set in memory
+    // Process the current row
 }
 ```
 
@@ -78,28 +80,25 @@ for (const auto& user : db.from(users_table)
 
 ## 3. Cooperative Cancellation via `std::stop_token`
 
-Pass a `std::stop_token` (from `std::stop_source`) inside `execution_options` for cooperative cancellation.
+Pass a `std::stop_token` from `std::stop_source` in `ExecutionOptions` for cooperative cancellation.
 
-When cancellation is requested:
-1. The registered `std::stop_callback` triggers underlying driver cancellation (`SQLCancel` on ODBC, `sqlite3_interrupt` on SQLite, or `PQcancel` on PostgreSQL).
-2. The stream iterator aborts and throws `cpplinq::operation_cancelled`.
+The iterator checks the token before fetching the next row and throws `OperationCancelled` when it observes a stop request. A registered callback also asks the driver to cancel work in progress. A driver may report its own `DbException` if it interrupts an operation before the iterator observes the token.
 
 ```cpp
 #include <stop_token>
-#include <thread>
 
 std::stop_source stop_source;
-execution_options options;
+ExecutionOptions options;
 options.stop_token = stop_source.get_token();
 
 try {
-    for (const auto& row : db.from(large_table).stream(options)) {
+    for (const auto& user : db.from(users_table).stream(options)) {
         // Process row...
-        if (some_condition) {
+        if (user.name == "Stop Here") {
             stop_source.request_stop(); // Cooperative cancel
         }
     }
-} catch (const cpplinq::operation_cancelled& ex) {
+} catch (const cpplinq::OperationCancelled& ex) {
     std::cout << "Query safely cancelled: " << ex.what() << "\n";
 }
 ```
@@ -108,7 +107,7 @@ try {
 
 ## 4. Explicit Statement Cancellation
 
-When application code manages an `IPreparedStatement` directly, calling `.cancel()` halts the running query asynchronously from any thread:
+When application code owns an `IPreparedStatement`, it can request driver cancellation by calling `.cancel()`. The driver determines whether an active call can be interrupted and what threading rules apply. Keep the statement and connection alive while making the request. The base implementation throws `UnsupportedFeature`.
 
 ```cpp
 auto stmt = conn->prepare("SELECT * FROM huge_table");
@@ -121,7 +120,7 @@ stmt->cancel();
 
 ## 5. Driver Capabilities & Info Introspection
 
-Database drivers query metadata once on connection and expose them via `.info()` and `.capabilities()`. This avoids brittle string matching on driver names:
+`.info()` reports driver and server information. `.capabilities()` reports features advertised by the backend implementation. Server versions and driver settings can affect their behavior.
 
 ```cpp
 const auto& caps = db.connection().capabilities();
@@ -142,15 +141,9 @@ std::cout << "Connected to: " << info.dbms_name
 
 ### Capability Matrix
 
-| Capability | SQLite | PostgreSQL | MSSQL | MySQL / MariaDB |
+| Statement option | SQLite | PostgreSQL | MySQL / MariaDB | SQL Server, Oracle, Informix |
 |---|---|---|---|---|
-| `cancel` | ✅ `sqlite3_interrupt` | ✅ `PQcancel` | ✅ `SQLCancel` | ✅ `SQLCancel` |
-| `streaming` | ✅ | ✅ | ✅ | ✅ |
-| `query_timeout` | ✅ `busy_timeout` | ✅ `statement_timeout` | ✅ `SQL_ATTR_QUERY_TIMEOUT` | ✅ `SQL_ATTR_QUERY_TIMEOUT` |
-| `transactions` | ✅ `BEGIN/COMMIT` | ✅ `BEGIN/COMMIT` | ✅ ODBC Tran | ✅ ODBC Tran |
-| `savepoints` | ✅ | ✅ | ✅ | ✅ |
-| `returning_clause`| ✅ | ✅ | ❌ | ❌ |
-| `output_clause` | ❌ | ❌ | ✅ | ❌ |
-| `upsert` | ✅ `ON CONFLICT` | ✅ `ON CONFLICT` | ✅ `MERGE` | ✅ `ON DUPLICATE` |
-| `window_functions`| ✅ | ✅ | ✅ | ✅ |
-| `ctes` | ✅ `WITH` | ✅ `WITH` | ✅ `WITH` | ✅ `WITH` |
+| Cancellation request | `sqlite3_interrupt` | `PQcancel` | `mysql_kill` | `SQLCancel` |
+| Timeout setting | `sqlite3_busy_timeout` | `SET statement_timeout` | `SET max_execution_time` | `SQL_ATTR_QUERY_TIMEOUT` |
+
+SQLite's busy timeout controls how long it retries on lock contention. PostgreSQL and MySQL set session options, so their settings can affect later statements on the same connection. The server or driver determines whether the requested setting is supported.

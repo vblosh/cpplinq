@@ -1,12 +1,12 @@
 # Row Materialization & Memory Management Guide
 
-`cpplinq` uses compile-time metaprogramming and member pointer reflection to materialize database rows into strongly-typed C++ structs, pairs, and tuples with **true zero-copy in-place hydration, zero runtime reflection overhead, zero intermediate string parsing, and zero redundant memory reallocations**.
+`cpplinq` maps database rows into C++ structs, pairs, and tuples through member pointers declared in a table schema. The mapper reads each field through the driver interface. Driver conversions and owning fields such as strings and blobs can copy or allocate.
 
 ---
 
 ## 1. Overview of Materialization
 
-All queries in `cpplinq` are constructed using **deferred execution**. Query building, filtering, joining, and sorting merely construct an Abstract Syntax Tree (AST). Database execution and row materialization take place **only** when a terminal method is invoked:
+Query construction is deferred. Filtering, joining, and sorting describe the query. A terminal method such as `to_list()` or `stream()` executes it.
 
 ```
                   ┌───────────────────────────────┐
@@ -27,16 +27,16 @@ All queries in `cpplinq` are constructed using **deferred execution**. Query bui
         ┌────────────────────────┼────────────────────────┐
         ▼                        ▼                        ▼
     .to_list()                .first()                .stream()
-(ChunkedList Zero-Copy)   (Single std::optional)   (Lazy C++20 Range)
+(ChunkedList)             (Single std::optional)   (Single-pass iteration)
 ```
 
 ---
 
 ## 2. Materialization Methods
 
-### 2.1 `.to_list()` — Zero-Copy In-Place Row Materialization
+### 2.1 `.to_list()` — In-Place Row Materialization
 
-Executes the query and materializes database rows directly into a **`cpplinq::ChunkedList<Entity, 64>`**. 
+Executes the query and materializes database rows into a `cpplinq::ChunkedList<Entity, 64>`.
 
 ```cpp
 auto users = db.from(users_table)
@@ -45,13 +45,11 @@ auto users = db.from(users_table)
                .to_list();
 ```
 
-#### Pure Zero-Copy & In-Place Hydration Architecture:
-Standard `std::vector::push_back` causes $O(\log N)$ memory reallocations during cursor iteration, repeatedly moving and copying all previously fetched structs. Furthermore, copying or moving structs out of cursor readers into temporary objects adds unnecessary overhead.
+#### In-Place Mapping
 
-`cpplinq` achieves **true zero-copy materialization**:
-1. **In-Place Chunk Construction**: As the cursor advances, `list.emplace_back()` constructs the destination entity directly in fixed-size 64-element heap chunk blocks.
-2. **Direct Field Writing**: `RowMapper::map_row(*reader, entity_ref)` writes column data directly into the newly constructed memory slot inside the chunk. **Zero temporary entity copies, zero struct moves.**
-3. **$O(1)$ Container Return**: When returning from `.to_list()`, `ChunkedList` is transferred by value in $O(1)$ by swapping the chunk pointer table. The entities inside the chunks never move.
+1. As the cursor advances, `list.emplace_back()` constructs each entity directly in a chunk of 64 elements.
+2. `RowMapper::map_row(*reader, entity_ref)` writes the fields into that entity. For example, an owning `std::string` gets its own copy of the text.
+3. Growth adds chunks while leaving existing entities in place. Moving the list transfers ownership of the chunks.
 
 ```cpp
 // Direct usage of ChunkedList as a rich container:
@@ -63,20 +61,20 @@ for (const auto& user : users) {
 User& first_user = users[0];
 User& checked_user = users.at(1);
 
-// Standard Algorithms and C++20 Ranges Views:
+// Sort the materialized entities:
 std::sort(users.begin(), users.end(), [](const auto& a, const auto& b) {
     return a.age < b.age;
 });
 
-// Conversion to contiguous std::vector when required:
-std::vector<User> vec = users.to_vector();
+// Move the entities into a contiguous vector and clear users:
+std::vector<User> vec = std::move(users).to_vector();
 ```
 
 ---
 
 ### 2.2 `.first()` — Single-Element Materialization
 
-Executes the query with an automatic `LIMIT 1` constraint and materializes at most a single matching entity into a `std::optional<Entity>`:
+`QueryBuilder::first()` sets the builder's limit to 1, calls `to_list()`, and moves the first entity into a `std::optional<Entity>` when a row exists.
 
 ```cpp
 std::optional<User> user = db.from(users_table)
@@ -90,14 +88,13 @@ if (user.has_value()) {
 }
 ```
 
-- **Optimized SQL**: Automatically appends `LIMIT 1` (or `TOP 1` / `FETCH FIRST 1 ROWS ONLY` depending on the dialect).
-- **Zero Heap Waste**: Materializes only 1 entity directly without allocating collection buffers.
+The dialect determines the SQL for the limit. Set a new limit explicitly before reusing the builder for a larger result.
 
 ---
 
 ### 2.3 `.count()` — Scalar Count Materialization
 
-Executes the query and returns the number of matching records as a `size_t`:
+On a single-table `QueryBuilder`, `count()` executes a separate `SELECT COUNT(*)` using the table and its `WHERE` clause. This counts matching rows before pagination.
 
 ```cpp
 size_t active_user_count = db.from(users_table)
@@ -107,9 +104,9 @@ size_t active_user_count = db.from(users_table)
 
 ---
 
-### 2.4 `.stream(ExecutionOptions options = {})` — Lazy C++20 Input Range
+### 2.4 `.stream(ExecutionOptions options = {})` — Single-Pass Iteration
 
-For large datasets, ETL pipelines, or memory-constrained applications, `.stream()` provides **zero-materialization streaming**. It returns a move-only, single-pass C++20 input range that yields entities one at a time as the cursor advances:
+`stream()` executes the query and returns a move-only `EntityStream`. A range-based `for` reads and maps one entity per iteration. The driver may already have buffered results.
 
 ```cpp
 cpplinq::ExecutionOptions options;
@@ -118,15 +115,12 @@ options.query_timeout_seconds = 30;
 for (const User& user : db.from(users_table)
                            .where(users_table["age"] >= 21)
                            .stream(options)) {
-    // Process one user at a time - 0 collection heap allocations!
+    // Process one user at a time
     std::cout << "User: " << user.name << ", Age: " << user.age << "\n";
 }
 ```
 
-#### Key Capabilities:
-- **Zero In-Memory Buffering**: Rows are fetched from the database network socket / cursor on demand during range iteration (`++it`).
-- **Cooperative Cancellation**: Pass a `std::stop_token` in `ExecutionOptions` to abort large streams cooperatively without blocking.
-- **Ranges Interoperability**: Compatible with standard algorithms and views (`std::views::take`, `std::views::filter`, `std::views::transform`).
+The loop variable refers to the current entity. Copy it to retain it after advancing. Keep the table definition and its connection alive until the stream is destroyed. For standard range adaptors, copy the required entities into a standard container first. See [streaming and cancellation](streaming_and_cancellation.md) for driver behavior.
 
 ---
 
@@ -151,7 +145,7 @@ cpplinq::ChunkedList<std::tuple<User, Order, Account>> triplets =
 ```
 
 ### Left Outer Joins $\to$ `ChunkedList<std::pair<E1, std::optional<E2>>>`
-For outer joins where the right-hand entity may not match, `cpplinq` wraps the joined entity in `std::optional`:
+The right-hand entity is optional. The mapper uses `std::nullopt` when every selected right-hand column is SQL `NULL`. Include a non-nullable column such as the primary key to distinguish a match.
 
 ```cpp
 auto results = db.from(users_table)
@@ -171,40 +165,7 @@ for (const auto& [user, order_opt] : results) {
 
 ## 4. Compile-Time `RowMapper` Architecture
 
-The core mapping engine is `RowMapper<Entity, ColumnDefs...>`. It uses compile-time member pointers and `std::index_sequence` to assign column values directly into struct members without dynamic dispatch:
-
-```cpp
-template <size_t I>
-void map_single_column(Entity& entity, IDataReader& reader) const {
-    const auto& col = std::get<I>(columns_);
-    using FieldType = std::remove_cvref_t<decltype(entity.*(col.member_ptr))>;
-    int col_idx = static_cast<int>(I) + offset_;
-
-    if (reader.is_null(col_idx)) {
-        if constexpr (is_nullable_v<FieldType>) {
-            entity.*(col.member_ptr) = std::nullopt;
-        }
-        return;
-    }
-
-    if constexpr (is_nullable_v<FieldType>) {
-        using InnerType = typename FieldType::value_type;
-        if constexpr (std::is_same_v<InnerType, int>) {
-            entity.*(col.member_ptr) = static_cast<int>(reader.get_int64(col_idx));
-        } else if constexpr (std::is_same_v<InnerType, std::string>) {
-            entity.*(col.member_ptr) = reader.get_string(col_idx);
-        }
-        // ...
-    } else {
-        if constexpr (std::is_same_v<FieldType, int>) {
-            entity.*(col.member_ptr) = static_cast<int>(reader.get_int64(col_idx));
-        } else if constexpr (std::is_same_v<FieldType, std::string>) {
-            entity.*(col.member_ptr) = reader.get_string(col_idx);
-        }
-        // ...
-    }
-}
-```
+[`RowMapper<Entity, ColumnDefs...>`](../include/cpplinq/mapping/row_mapper.h) uses member pointers and `std::index_sequence` to map fields by column position. Joined queries supply a starting column offset for each entity. The type of each field selects the virtual `IDataReader` accessor. For a SQL `NULL` the mapper resets an optional field and leaves other fields at their existing value.
 
 ### Supported Data Types & Conversions:
 | C++ Type | SQL / ODBC Mapping | Description / Cross-Dialect Handling |
@@ -214,11 +175,11 @@ void map_single_column(Entity& entity, IDataReader& reader) const {
 | `double`, `float` | `DOUBLE PRECISION`, `FLOAT`, `REAL` | IEEE-754 floating-point numbers |
 | `bool` | `BOOLEAN`, `BIT`, `INTEGER` | Truth values (native boolean / bit / int flags) |
 | `std::string` | `VARCHAR`, `TEXT`, `NVARCHAR` | UTF-8 string data |
-| `std::wstring` | `NVARCHAR`, `WCHAR`, `WVARCHAR` | UTF-16 Unicode wide string data |
-| `std::vector<uint8_t>`, `std::vector<char>`, `std::vector<std::byte>` | `BLOB`, `BYTEA`, `VARBINARY(MAX)` | Raw binary byte storage |
+| `std::wstring` | `NVARCHAR`, `TEXT`, `VARCHAR` | Wide text converted by the driver |
+| `std::vector<uint8_t>` | `BLOB`, `BYTEA`, `VARBINARY(MAX)` | Raw binary byte storage |
 | `cpplinq::SqlNumeric` | `NUMERIC(p, s)`, `DECIMAL(p, s)` | Exact-precision fixed-point decimal arithmetic |
-| `cpplinq::SqlDate`, `std::chrono::year_month_day` | `DATE` | Gregorian calendar date (`YYYY-MM-DD`) |
-| `cpplinq::SqlTime`, `std::chrono::hh_mm_ss` | `TIME` | Wall-clock time (`HH:MM:SS`) |
+| `cpplinq::SqlDate` | `DATE` | Gregorian calendar date (`YYYY-MM-DD`) |
+| `cpplinq::SqlTime` | `TIME` | Wall-clock time (`HH:MM:SS`) |
 | `cpplinq::SqlTimestamp`, `std::chrono::system_clock::time_point` | `TIMESTAMP`, `DATETIME`, `DATETIME2` | Date and time instant (`YYYY-MM-DD HH:MM:SS.ffffff`) |
 | `cpplinq::SqlInterval`, `std::chrono::duration` | `INTERVAL`, `VARCHAR` | Time interval / duration (`D HH:MM:SS`) |
 | `cpplinq::SqlGuid` | `UUID`, `UNIQUEIDENTIFIER`, `VARCHAR(36)` | Standard 128-bit RFC 4122 UUID / GUID |
@@ -228,10 +189,10 @@ void map_single_column(Entity& entity, IDataReader& reader) const {
 
 ## 5. Comparison Matrix of Materialization Methods
 
-| Method | Return Type | Memory Footprint | Move/Copy Overhead | Best Use Case |
-|---|---|---|---|---|
-| **`.to_list()`** | `ChunkedList<Entity, 64>` | Block-allocated chunks | **0 moves, 0 copies** (in-place hydration) | Primary querying, sorting, ranges algorithms, high throughput |
-| **`list.to_vector()`** | `std::vector<Entity>` | Contiguous array | 1 sequential move pass | Legacy APIs or C-libraries requiring `data()` contiguous pointers |
-| **`.first()`** | `std::optional<Entity>` | $O(1)$ single struct | **0** | Finding by primary key, unique constraint, or existence check |
-| **`.count()`** | `size_t` | $O(1)$ scalar | **0** | Pagination counters, cardinality checks |
-| **`.stream()`** | `EntityStream` (C++20 Range) | $O(1)$ active row buffer | **0** (no container allocated) | Large datasets, continuous data processing, pipeline transforms |
+| Method | Return type | Result storage |
+|---|---|---|
+| `.to_list()` | `ChunkedList<Entity, 64>` | Entities mapped in place in allocated chunks |
+| `list.to_vector()` | `std::vector<Entity>` | Contiguous storage. A const list copies its elements, a mutable list moves them, and the rvalue overload also clears the original list. |
+| `.first()` | `std::optional<Entity>` | On `QueryBuilder`, an entity moved from a one-row list |
+| `.count()` | `size_t` | A scalar count from a single-table query |
+| `.stream()` | `EntityStream` | One current entity per iterator, plus driver-owned reader storage |

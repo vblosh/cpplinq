@@ -19,17 +19,25 @@ sudo apt-get update && sudo apt-get install -y \
     odbc-postgresql \
     odbc-mariadb \
     default-mysql-client \
-    postgresql-client
+    postgresql-client \
+    libpq-dev \
+    libmariadb-dev
 ```
 
+Install the vendor ODBC driver for each ODBC database you plan to use. The PostgreSQL and MySQL backends use their native client libraries.
+
+### Windows
+
+Use a Visual Studio developer shell with the MSVC C++ toolchain, CMake, and the client libraries for the enabled drivers. On Windows, the runtime also needs the client DLLs on its search path.
+
 ### Docker (for Integration Databases)
-Database integration tests require active database instances (PostgreSQL, MySQL, SQL Server, Oracle, Informix). A preconfigured Docker Compose file is located at `scripts/docker-compose.integration.yml`.
+The Compose file at `scripts/docker-compose.integration.yml` starts PostgreSQL, MySQL, and SQL Server. Provision Oracle and Informix separately. SQLite tests use in-memory databases.
 
 ---
 
 ## 2. Managing Test Database Containers
 
-To start all required database containers:
+Start the available database containers.
 ```bash
 docker compose -f scripts/docker-compose.integration.yml up -d
 ```
@@ -48,7 +56,7 @@ docker compose -f scripts/docker-compose.integration.yml down
 
 ## 3. Configuring Test Environment Variables
 
-Before running tests or CMake directly, configure the ODBC driver and database connection strings:
+The environment scripts set connection variables for local test databases. When using an ODBC DSN, register it first with the appropriate `setup_odbc_dsn` script or with your ODBC tooling. See [the connection variable table](dialects_and_drivers.md#2-environment-variables-for-integration-tests) for direct executable invocations.
 
 ### Linux / WSL:
 ```bash
@@ -64,14 +72,14 @@ source ./scripts/set_test_env.sh
 
 ## 4. Automated Integration Test Runner
 
-Use the provided helper script to automatically build and run integration tests for any or all database backends:
+The integration runners configure and build on each run. Pass `--skip-build` in Bash or `-SkipBuild` in PowerShell to use existing executables.
 
 ```bash
-# Run all integration tests
+# Run all integration tests with all database backends provisioned
 ./scripts/run_odbc_integration_tests.sh
 
-# Automatically start Docker containers, run tests, and tear down:
-./scripts/run_odbc_integration_tests.sh --docker --stop-docker
+# Start the Compose services, test PostgreSQL, and stop the containers
+./scripts/run_odbc_integration_tests.sh --docker --stop-docker -d postgres
 
 # Run tests for a specific database backend:
 ./scripts/run_odbc_integration_tests.sh -d sqlite
@@ -81,6 +89,12 @@ Use the provided helper script to automatically build and run integration tests 
 ./scripts/run_odbc_integration_tests.sh -d oracle
 ./scripts/run_odbc_integration_tests.sh -d informix
 ```
+
+```powershell
+.\scripts\run_odbc_integration_tests.ps1 -Database MSSQL -Mode Local
+```
+
+Both runners return success when each selected suite ran at least one test and every executed test passed without skips. A skipped suite, a partial run, or a filter that selects zero tests returns a nonzero exit code. Select the backend you have provisioned when running locally. See [Dialects & Drivers](dialects_and_drivers.md) for connection variable precedence.
 
 ---
 
@@ -109,6 +123,8 @@ cmake --build build --parallel
 # 4. Run all tests
 ctest --test-dir build --output-on-failure
 ```
+
+All backend build options default to `ON`. Pass `-DCPPLINQ_ENABLE_<BACKEND>=OFF` for drivers you want to omit. Run CTest with `--verbose` to see skipped GoogleTest cases. Use the integration runner when your command must require live tests to pass.
 
 ---
 
@@ -162,6 +178,8 @@ Each test target compiles to an independent executable in `<build_dir>/tests/`:
 ./build/tests/test_query_builder
 ./build/tests/test_row_mapper
 ./build/tests/test_chunked_buffer
+./build/tests/test_data_types
+./build/tests/test_async_operations
 ./build/tests/test_streaming
 ./build/tests/test_connection_pool
 

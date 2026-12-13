@@ -29,7 +29,7 @@ IConnection& conn_ref = db.connection();
 
 ## 2. Parameterless Direct SQL Execution
 
-For commands, DDL migrations, or static queries without runtime parameters, direct execution provides a fast execution path.
+Use direct execution for commands, DDL migrations, or static queries without runtime parameters. The implementation depends on the selected driver.
 
 ### 2.1 Direct DDL & Commands (`execute` / `execute_raw`)
 Executes an arbitrary SQL statement without returning data or affected row counts.
@@ -128,8 +128,8 @@ while (reader->next()) {
 | `uint64_t` | `stmt->bind(col, uint64_t(val))` | `reader->get_uint64(col)` | 64-bit unsigned integer |
 | `double` / `float` | `stmt->bind(col, double(val))` | `reader->get_double(col)` | IEEE floating point |
 | `std::string` | `stmt->bind(col, std::string(val))` | `reader->get_string(col)` | UTF-8 encoded string |
-| `std::string_view` | `stmt->bind(col, std::string(val))` | `reader->get_string_view(col)` | String view |
-| `std::wstring` | `stmt->bind(col, std::wstring(val))` | `reader->get_wstring(col)` | UTF-16 Unicode string |
+| `std::string_view` | `stmt->bind(col, std::string(val))` | `reader->get_string_view(col)` | View into driver-owned storage. Copy before advancing the cursor to retain it. |
+| `std::wstring` | `stmt->bind(col, std::wstring(val))` | `reader->get_wstring(col)` | Wide text converted by the driver |
 | `bool` | `stmt->bind(col, bool(val))` | `reader->get_bool(col)` | Boolean flag |
 | `std::vector<uint8_t>` | `stmt->bind(col, blob_bytes)` | `reader->get_blob(col)` | Binary large object (BLOB) |
 | `SqlNumeric` | `stmt->bind(col, SqlNumeric("123.45"))` | `reader->get_numeric(col)` | Exact-precision decimal |
@@ -142,9 +142,9 @@ while (reader->next()) {
 
 ---
 
-## 5. Lazy C++20 Range Streaming (`conn->stream`)
+## 5. Single-Pass Streaming (`conn->stream`)
 
-For large result sets, [`conn->stream()`](../include/cpplinq/driver/connection.h) returns a single-pass C++20 input range ([`RowStream`](../include/cpplinq/core/streaming.h)) over [`RowRecord`](../include/cpplinq/core/streaming.h):
+[`conn->stream()`](../include/cpplinq/driver/connection.h) prepares and executes the SQL, then returns a move-only [`RowStream`](../include/cpplinq/core/streaming.h). Use range-based `for` to consume its `RowRecord` values. Copy rows you need to keep past the current iteration, and keep the connection open until the stream is destroyed. Driver-side results may be buffered.
 
 ```cpp
 #include <cpplinq/core/streaming.h>
@@ -181,9 +181,9 @@ options.query_timeout_seconds = 10;
 options.stop_token = stop_source.get_token();
 
 try {
-    for (const RowRecord& row : conn->stream("SELECT * FROM heavy_table", {}, options)) {
-        if (/* condition to abort */) {
-            stop_source.request_stop(); // Issues statement cancellation
+    for (const RowRecord& row : conn->stream("SELECT id, name FROM users ORDER BY id", {}, options)) {
+        if (row.get_int64(0) >= 1000) {
+            stop_source.request_stop();
         }
     }
 } catch (const OperationCancelled& ex) {
@@ -197,7 +197,7 @@ try {
 
 ## 7. Fast Batch Array Parameter Inserts
 
-When inserting large volumes of rows with raw SQL, [`conn->insert_many_batch()`](../include/cpplinq/driver/connection.h) leverages backend driver array parameter binding when available:
+[`conn->insert_many_batch()`](../include/cpplinq/driver/connection.h) takes a flat row-major parameter buffer. Drivers can use array binding or another backend-specific batch path. The default implementation runs a prepared insert for each row.
 
 ```cpp
 // Prepare flat parameter buffer for 1,000 rows (2 columns: id, name)
@@ -221,7 +221,7 @@ size_t inserted = conn->insert_many_batch(
 
 ## 8. RAII Transactions with Raw SQL
 
-The [`Transaction`](../include/cpplinq/driver/connection.h) guard ensures ACID transaction guarantees. If an uncaught exception is thrown or `tx.commit()` is not reached, the transaction automatically rolls back upon destruction:
+The [`Transaction`](../include/cpplinq/driver/connection.h) guard begins a driver transaction. If the guard is destroyed before a successful commit, it attempts to roll back.
 
 ```cpp
 {
