@@ -18,6 +18,7 @@ jobs:
   linux-matrix:
     name: Linux (${{ matrix.name }})
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     strategy:
       fail-fast: false
@@ -172,6 +173,7 @@ jobs:
           ctest \
             --test-dir "${{ matrix.build_dir }}" \
             --exclude-regex '^test_([a-z]+_integration|connection_pool|streaming)$' \
+            --timeout 60 \
             --output-on-failure
 
           for database in sqlite postgres mysql mssql; do
@@ -187,6 +189,7 @@ jobs:
   windows:
     name: Windows (MSVC Release)
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -210,11 +213,21 @@ jobs:
       - name: Configure PATH for MySQL client DLLs
         shell: pwsh
         run: |
-          if (Test-Path "C:\Program Files\MySQL\MySQL Server 8.0\lib") {
-            "C:\Program Files\MySQL\MySQL Server 8.0\lib" | Out-File -FilePath $env:GITHUB_PATH -Append
-          }
-          if (Test-Path "C:\Program Files\MySQL\MySQL Server 8.0\bin") {
-            "C:\Program Files\MySQL\MySQL Server 8.0\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          $mysqlRoots = @(
+            "C:\Program Files\MySQL\MySQL Server *",
+            "C:\Program Files\MySQL\MySQL Connector *",
+            "C:\Program Files\MariaDB\MariaDB C Connector*",
+            "C:\Program Files (x86)\MySQL\MySQL Server *"
+          )
+          foreach ($pattern in $mysqlRoots) {
+            Get-ChildItem -Path $pattern -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+              foreach ($sub in @("lib", "bin")) {
+                $dir = Join-Path $_.FullName $sub
+                if (Test-Path $dir) {
+                  $dir | Out-File -FilePath $env:GITHUB_PATH -Append
+                }
+              }
+            }
           }
 
       - name: Configure
@@ -232,7 +245,7 @@ jobs:
       - name: Test
         shell: powershell
         run: |
-          ctest --test-dir build --exclude-regex '^test_([a-z]+_integration|connection_pool|streaming)$' --output-on-failure
+          ctest --test-dir build --exclude-regex '^test_([a-z]+_integration|connection_pool|streaming)$' --timeout 60 --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           foreach ($database in @("SQLite", "MSSQL")) {
             .\scripts\run_odbc_integration_tests.ps1 -Database $database -Mode Local -SkipBuild
