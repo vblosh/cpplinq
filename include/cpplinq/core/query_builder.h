@@ -22,6 +22,22 @@
 
 namespace cpplinq {
 
+namespace detail {
+
+// The operation owns its query state across suspension.
+template <typename Operation>
+Task<std::invoke_result_t<Operation&>> run_query_async(
+    Operation operation, ExecutionOptions options, std::shared_ptr<IAsyncExecutor> exec
+) {
+    co_await schedule_on(exec);
+    if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
+        throw OperationCancelled("Query cancelled by stop_token");
+    }
+    co_return operation();
+}
+
+} // namespace detail
+
 enum class JoinType {
     Inner,
     Left
@@ -175,27 +191,24 @@ public:
     }
 
     Task<ChunkedList<ResultType, 64>> to_list_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
-        co_await schedule_on(exec);
-        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
-            throw OperationCancelled("Query cancelled by stop_token");
-        }
-        co_return to_list();
+        return detail::run_query_async(
+            [query = *this]() mutable { return query.to_list(); },
+            std::move(options), std::move(exec)
+        );
     }
 
     Task<std::optional<ResultType>> first_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
-        co_await schedule_on(exec);
-        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
-            throw OperationCancelled("Query cancelled by stop_token");
-        }
-        co_return first();
+        return detail::run_query_async(
+            [query = *this]() mutable { return query.first(); },
+            std::move(options), std::move(exec)
+        );
     }
 
     Task<size_t> count_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
-        co_await schedule_on(exec);
-        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
-            throw OperationCancelled("Query cancelled by stop_token");
-        }
-        co_return count();
+        return detail::run_query_async(
+            [query = *this]() mutable { return query.count(); },
+            std::move(options), std::move(exec)
+        );
     }
 
     template <typename OtherEntity, typename... OtherCols>
@@ -432,27 +445,24 @@ public:
     }
 
     Task<ChunkedList<ResultType, 64>> to_list_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
-        co_await schedule_on(exec);
-        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
-            throw OperationCancelled("Query cancelled by stop_token");
-        }
-        co_return to_list();
+        return detail::run_query_async(
+            [query = *this]() mutable { return query.to_list(); },
+            std::move(options), std::move(exec)
+        );
     }
 
     Task<std::optional<ResultType>> first_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
-        co_await schedule_on(exec);
-        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
-            throw OperationCancelled("Query cancelled by stop_token");
-        }
-        co_return first();
+        return detail::run_query_async(
+            [query = *this]() mutable { return query.first(); },
+            std::move(options), std::move(exec)
+        );
     }
 
     Task<size_t> count_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
-        co_await schedule_on(exec);
-        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
-            throw OperationCancelled("Query cancelled by stop_token");
-        }
-        co_return count();
+        return detail::run_query_async(
+            [query = *this]() mutable { return query.count(); },
+            std::move(options), std::move(exec)
+        );
     }
 
 private:
@@ -618,27 +628,24 @@ public:
     }
 
     Task<ChunkedList<Entity, 64>> to_list_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
-        co_await schedule_on(exec);
-        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
-            throw OperationCancelled("Query cancelled by stop_token");
-        }
-        co_return to_list();
+        return detail::run_query_async(
+            [query = *this]() mutable { return query.to_list(); },
+            std::move(options), std::move(exec)
+        );
     }
 
     Task<std::optional<Entity>> first_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
-        co_await schedule_on(exec);
-        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
-            throw OperationCancelled("Query cancelled by stop_token");
-        }
-        co_return first();
+        return detail::run_query_async(
+            [query = *this]() mutable { return query.first(); },
+            std::move(options), std::move(exec)
+        );
     }
 
     Task<size_t> count_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
-        co_await schedule_on(exec);
-        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
-            throw OperationCancelled("Query cancelled by stop_token");
-        }
-        co_return count();
+        return detail::run_query_async(
+            [query = *this]() mutable { return query.count(); },
+            std::move(options), std::move(exec)
+        );
     }
 
 private:
@@ -1102,11 +1109,10 @@ public:
 
     // Terminal async: to_list_async
     Task<ChunkedList<Entity, 64>> to_list_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
-        co_await schedule_on(exec);
-        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
-            throw OperationCancelled("Query cancelled by stop_token");
-        }
-        co_return to_list();
+        return detail::run_query_async(
+            [query = *this]() mutable { return query.to_list(); },
+            std::move(options), std::move(exec)
+        );
     }
 
     // Terminal async: stream_async
@@ -1145,92 +1151,82 @@ public:
 
     // Terminal async: first_async
     Task<std::optional<Entity>> first_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
-        co_await schedule_on(exec);
-        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
-            throw OperationCancelled("Query cancelled by stop_token");
-        }
-        co_return first();
+        return detail::run_query_async(
+            [query = *this]() mutable { return query.first(); },
+            std::move(options), std::move(exec)
+        );
     }
 
     // Terminal async: count_async
     Task<size_t> count_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
-        co_await schedule_on(exec);
-        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
-            throw OperationCancelled("Query cancelled by stop_token");
-        }
-        co_return count();
+        return detail::run_query_async(
+            [query = *this]() mutable { return query.count(); },
+            std::move(options), std::move(exec)
+        );
     }
 
     // Terminal async: count_distinct_async
     Task<size_t> count_distinct_async(const expr::Expr& column, ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
-        co_await schedule_on(exec);
-        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
-            throw OperationCancelled("Query cancelled by stop_token");
-        }
-        co_return count_distinct(column);
+        return detail::run_query_async(
+            [query = *this, column]() mutable { return query.count_distinct(column); },
+            std::move(options), std::move(exec)
+        );
     }
 
     // Terminal async: avg_async
     Task<std::optional<double>> avg_async(const expr::Expr& column, ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
-        co_await schedule_on(exec);
-        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
-            throw OperationCancelled("Query cancelled by stop_token");
-        }
-        co_return avg(column);
+        return detail::run_query_async(
+            [query = *this, column]() mutable { return query.avg(column); },
+            std::move(options), std::move(exec)
+        );
     }
 
     // Terminal async: sum_async
     Task<std::optional<double>> sum_async(const expr::Expr& column, ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
-        co_await schedule_on(exec);
-        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
-            throw OperationCancelled("Query cancelled by stop_token");
-        }
-        co_return sum(column);
+        return detail::run_query_async(
+            [query = *this, column]() mutable { return query.sum(column); },
+            std::move(options), std::move(exec)
+        );
     }
 
     // Terminal async: min_val_async
     Task<std::optional<double>> min_val_async(const expr::Expr& column, ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
-        co_await schedule_on(exec);
-        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
-            throw OperationCancelled("Query cancelled by stop_token");
-        }
-        co_return min_val(column);
+        return detail::run_query_async(
+            [query = *this, column]() mutable { return query.min_val(column); },
+            std::move(options), std::move(exec)
+        );
     }
 
     // Terminal async: max_val_async
     Task<std::optional<double>> max_val_async(const expr::Expr& column, ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
-        co_await schedule_on(exec);
-        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
-            throw OperationCancelled("Query cancelled by stop_token");
-        }
-        co_return max_val(column);
+        return detail::run_query_async(
+            [query = *this, column]() mutable { return query.max_val(column); },
+            std::move(options), std::move(exec)
+        );
     }
 
     // Terminal async: update_async
     Task<size_t> update_async(std::vector<expr::AssignExpr> assignments, ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
-        co_await schedule_on(exec);
-        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
-            throw OperationCancelled("Query cancelled by stop_token");
-        }
-        co_return update(std::move(assignments));
+        return detail::run_query_async(
+            [query = *this, assignments = std::move(assignments)]() mutable { return query.update(std::move(assignments)); },
+            std::move(options), std::move(exec)
+        );
     }
 
     // Terminal async: remove_async
     Task<size_t> remove_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
-        co_await schedule_on(exec);
-        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
-            throw OperationCancelled("Query cancelled by stop_token");
-        }
-        co_return remove();
+        return detail::run_query_async(
+            [query = *this]() mutable { return query.remove(); },
+            std::move(options), std::move(exec)
+        );
     }
 
     // Terminal async: exists_async
     Task<bool> exists_async(ExecutionOptions options = {}, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
-        co_await schedule_on(exec);
-        if (options.stop_token.has_value() && options.stop_token->stop_requested()) {
-            throw OperationCancelled("Query cancelled by stop_token");
-        }
-        co_return exists();
+        return detail::run_query_async(
+            [query = *this]() mutable { return query.exists(); },
+            std::move(options), std::move(exec)
+        );
     }
 
 private:

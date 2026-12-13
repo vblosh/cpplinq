@@ -493,6 +493,9 @@ TEST(AsyncOperationsTest, NonCoroutineBridges) {
     size_t count = task1.get();
     EXPECT_EQ(count, 1u);
 
+    auto average_task = db.from(async_users_table).avg_async(async_users_table["score"]);
+    EXPECT_EQ(average_task.get(), std::optional<double>{91.0});
+
     // Test task.to_future()
     auto task2 = db.from(async_users_table).to_list_async();
     std::future<ChunkedList<AsyncUser, 64>> fut = task2.to_future();
