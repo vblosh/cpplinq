@@ -58,6 +58,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+case "$DATABASE" in
+    all|mssql|postgres|mysql|oracle|informix|sqlite) ;;
+    *) echo "[ERROR] Unknown database: $DATABASE" >&2; exit 1 ;;
+esac
+
 # Resolve default build directory if not explicitly specified
 if [ "$BUILD_DIR_SPECIFIED" = false ]; then
     if [ -f "${PROJECT_ROOT}/build/CMakeCache.txt" ]; then
@@ -176,56 +181,29 @@ ORACLE_DRIVER="$(find_odbc_driver "Oracle in OraDB23Home1" "Oracle in OraDB21Hom
 INFORMIX_DRIVER="$(find_odbc_driver "IBM INFORMIX ODBC DRIVER (64-bit)" "IBM INFORMIX ODBC DRIVER" "IBM INFORMIX 3.82 32 BIT")"
 SQLITE_DRIVER="$(find_odbc_driver "SQLite3" "SQLite" "SQLite3 ODBC Driver" "SQLite ODBC Driver")"
 
-# Set connection strings with overrides or defaults
+set_connection_string() {
+    local primary="CPPLINQ_${1}_ODBC" legacy="CPPDB_${1}_ODBC"
+    local connection="${2:-${!primary:-${!legacy:-$3}}}"
+    export "$primary=$connection" "$legacy=$connection"
+}
+
+set_connection_string POSTGRES "$POSTGRES_CONN" "Driver={${PG_DRIVER}};Server=localhost;Port=5432;Database=cppdb;Uid=cppdb;Pwd=cppdb_password;"
+set_connection_string MSSQL "$MSSQL_CONN" "Driver={${MSSQL_DRIVER}};Server=127.0.0.1,1433;Database=master;Uid=sa;Pwd=Password123!;TrustServerCertificate=yes;"
+set_connection_string MYSQL "$MYSQL_CONN" "Driver={${MYSQL_DRIVER}};Server=127.0.0.1;Port=3306;Database=cppdb;Uid=cppdb;Pwd=cppdb_password;"
+set_connection_string ORACLE "$ORACLE_CONN" "Driver={${ORACLE_DRIVER}};Dbq=127.0.0.1:1521/FREEPDB1;Uid=cppdb;Pwd=cppdb_password;"
+set_connection_string INFORMIX "$INFORMIX_CONN" "Driver={${INFORMIX_DRIVER}};Server=informix;Database=testdb;Host=127.0.0.1;Service=9088;Uid=informix;Pwd=in4mix;DELIMIDENT=Y;CLIENT_LOCALE=en_us.utf8;DB_LOCALE=en_us.utf8;"
+set_connection_string SQLITE "$SQLITE_CONN" "Driver={${SQLITE_DRIVER}};Database=/tmp/cppdb.sqlite;"
+
+# An explicit CLI override also takes precedence over native connection variables.
 if [ -n "$POSTGRES_CONN" ]; then
-    export CPPLINQ_POSTGRES_ODBC="$POSTGRES_CONN"
-elif [ -z "${CPPLINQ_POSTGRES_ODBC:-}" ]; then
-    export CPPLINQ_POSTGRES_ODBC="Driver={${PG_DRIVER}};Server=localhost;Port=5432;Database=cppdb;Uid=cppdb;Pwd=cppdb_password;"
+    unset CPPLINQ_POSTGRES_LIBPQ
 fi
-export CPPDB_POSTGRES_ODBC="$CPPLINQ_POSTGRES_ODBC"
-
-if [ -n "$MSSQL_CONN" ]; then
-    export CPPLINQ_MSSQL_ODBC="$MSSQL_CONN"
-elif [ -z "${CPPLINQ_MSSQL_ODBC:-}" ]; then
-    export CPPLINQ_MSSQL_ODBC="Driver={${MSSQL_DRIVER}};Server=127.0.0.1,1433;Database=master;Uid=sa;Pwd=Password123!;TrustServerCertificate=yes;"
-fi
-export CPPDB_MSSQL_ODBC="$CPPLINQ_MSSQL_ODBC"
-
 if [ -n "$MYSQL_CONN" ]; then
-    export CPPLINQ_MYSQL_ODBC="$MYSQL_CONN"
-elif [ -z "${CPPLINQ_MYSQL_ODBC:-}" ]; then
-    export CPPLINQ_MYSQL_ODBC="Driver={${MYSQL_DRIVER}};Server=127.0.0.1;Port=3306;Database=cppdb;Uid=cppdb;Pwd=cppdb_password;"
+    unset CPPLINQ_MYSQL_CLIENT
 fi
-export CPPDB_MYSQL_ODBC="$CPPLINQ_MYSQL_ODBC"
 
-if [ -n "$ORACLE_CONN" ]; then
-    export CPPLINQ_ORACLE_ODBC="$ORACLE_CONN"
-elif [ -z "${CPPLINQ_ORACLE_ODBC:-}" ]; then
-    export CPPLINQ_ORACLE_ODBC="Driver={${ORACLE_DRIVER}};Dbq=127.0.0.1:1521/FREEPDB1;Uid=cppdb;Pwd=cppdb_password;"
-fi
-export CPPDB_ORACLE_ODBC="$CPPLINQ_ORACLE_ODBC"
-
-if [ -n "$INFORMIX_CONN" ]; then
-    export CPPLINQ_INFORMIX_ODBC="$INFORMIX_CONN"
-elif [ -z "${CPPLINQ_INFORMIX_ODBC:-}" ]; then
-    export CPPLINQ_INFORMIX_ODBC="Driver={${INFORMIX_DRIVER}};Server=informix;Database=testdb;Host=127.0.0.1;Service=9088;Uid=informix;Pwd=in4mix;DELIMIDENT=Y;CLIENT_LOCALE=en_us.utf8;DB_LOCALE=en_us.utf8;"
-fi
-export CPPDB_INFORMIX_ODBC="$CPPLINQ_INFORMIX_ODBC"
-
-if [ -n "$SQLITE_CONN" ]; then
-    export CPPLINQ_SQLITE_ODBC="$SQLITE_CONN"
-elif [ -z "${CPPLINQ_SQLITE_ODBC:-}" ]; then
-    export CPPLINQ_SQLITE_ODBC="Driver={${SQLITE_DRIVER}};Database=/tmp/cppdb.sqlite;"
-fi
-export CPPDB_SQLITE_ODBC="$CPPLINQ_SQLITE_ODBC"
-
-echo "[INFO] Build Directory       = ${BUILD_DIR}"
-echo "[INFO] CPPLINQ_POSTGRES_ODBC = ${CPPLINQ_POSTGRES_ODBC}"
-echo "[INFO] CPPLINQ_MSSQL_ODBC    = ${CPPLINQ_MSSQL_ODBC}"
-echo "[INFO] CPPLINQ_MYSQL_ODBC    = ${CPPLINQ_MYSQL_ODBC}"
-echo "[INFO] CPPLINQ_ORACLE_ODBC   = ${CPPLINQ_ORACLE_ODBC}"
-echo "[INFO] CPPLINQ_INFORMIX_ODBC = ${CPPLINQ_INFORMIX_ODBC}"
-echo "[INFO] CPPLINQ_SQLITE_ODBC   = ${CPPLINQ_SQLITE_ODBC}"
+echo "[INFO] Database selection: ${DATABASE}"
+echo "[INFO] Build directory: ${BUILD_DIR}"
 
 if [ "$SKIP_BUILD" = false ]; then
     echo "========================================================"
@@ -242,26 +220,25 @@ if [ "$SKIP_BUILD" = false ]; then
         fi
     fi
 
-    if [ ! -f "${BUILD_DIR}/CMakeCache.txt" ]; then
-        CMAKE_EXTRA_ARGS=()
-        if [ -d "$HOME/.local/usr/include" ] && [ -f "$HOME/.local/usr/lib/x86_64-linux-gnu/libodbc.so" ]; then
-            CMAKE_EXTRA_ARGS+=(
-                -DODBC_INCLUDE_DIR="$HOME/.local/usr/include"
-                -DODBC_LIBRARY="$HOME/.local/usr/lib/x86_64-linux-gnu/libodbc.so"
-            )
-        fi
-
-        cmake -S "${PROJECT_ROOT}" -B "${BUILD_DIR}" \
-            -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
-            -DCPPLINQ_BUILD_TESTS=ON \
-            -DCPPLINQ_ENABLE_SQLITE=ON \
-            -DCPPLINQ_ENABLE_MSSQL=ON \
-            -DCPPLINQ_ENABLE_POSTGRES=ON \
-            -DCPPLINQ_ENABLE_MYSQL=ON \
-            -DCPPLINQ_ENABLE_ORACLE=ON \
-            -DCPPLINQ_ENABLE_INFORMIX=ON \
-            "${CMAKE_EXTRA_ARGS[@]}"
+    CMAKE_EXTRA_ARGS=()
+    if [ ! -f "${BUILD_DIR}/CMakeCache.txt" ] && [ -d "$HOME/.local/usr/include" ] &&
+       [ -f "$HOME/.local/usr/lib/x86_64-linux-gnu/libodbc.so" ]; then
+        CMAKE_EXTRA_ARGS+=(
+            -DODBC_INCLUDE_DIR="$HOME/.local/usr/include"
+            -DODBC_LIBRARY="$HOME/.local/usr/lib/x86_64-linux-gnu/libodbc.so"
+        )
     fi
+
+    cmake -S "${PROJECT_ROOT}" -B "${BUILD_DIR}" \
+        -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
+        -DCPPLINQ_BUILD_TESTS=ON \
+        -DCPPLINQ_ENABLE_SQLITE=ON \
+        -DCPPLINQ_ENABLE_MSSQL=ON \
+        -DCPPLINQ_ENABLE_POSTGRES=ON \
+        -DCPPLINQ_ENABLE_MYSQL=ON \
+        -DCPPLINQ_ENABLE_ORACLE=ON \
+        -DCPPLINQ_ENABLE_INFORMIX=ON \
+        "${CMAKE_EXTRA_ARGS[@]}"
 
     TARGET_ARGS=()
     if [[ "$DATABASE" == "all" || "$DATABASE" == "sqlite" ]]; then
@@ -338,9 +315,37 @@ run_single_test() {
     echo -e "\033[35m>> Running ${label} (${exe_path})...\033[0m"
     local start_time
     start_time=$(date +%s%N 2>/dev/null || date +%s)
-    local status="PASSED"
-    if ! "$exe_path"; then
+    local output status
+    local passed_summary='^\[  PASSED  \] ([0-9]+) tests?\.$'
+    local skipped_summary='^\[  SKIPPED \] [1-9][0-9]* tests?, listed below:$'
+    if output=$("$exe_path" --gtest_color=no --gtest_brief=0); then
+        local passed="" skipped=false line
+        while IFS= read -r line; do
+            line="${line%$'\r'}"
+            if [[ "$line" =~ $passed_summary ]]; then
+                passed="${BASH_REMATCH[1]}"
+            elif [[ "$line" =~ $skipped_summary ]]; then
+                skipped=true
+            fi
+        done <<< "$output"
+
+        if [ -z "$passed" ]; then
+            status="NO_RESULTS"
+        elif [ "$skipped" = true ]; then
+            status="PARTIAL"
+            if [ "$passed" = 0 ]; then
+                status="SKIPPED"
+            fi
+        elif [ "$passed" = 0 ]; then
+            status="NO_TESTS"
+        else
+            status="PASSED"
+        fi
+    else
         status="FAILED"
+    fi
+    printf '%s\n' "$output"
+    if [ "$status" != "PASSED" ]; then
         ALL_PASSED=false
     fi
     local end_time
@@ -408,7 +413,7 @@ if [ "$ALL_PASSED" = true ]; then
     exit 0
 else
     echo ""
-    echo -e "\033[31m[ERROR] SOME INTEGRATION TESTS FAILED!\033[0m"
+    echo -e "\033[31m[ERROR] INTEGRATION TEST RUN INCOMPLETE OR FAILED\033[0m"
     exit 1
 fi
 

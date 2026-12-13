@@ -1,5 +1,8 @@
 # Streaming, Cooperative Cancellation & Driver Capabilities
 
+For coroutine consumers, [stream_async()](asynchronous_operations.md#chunked-streaming-with-stream_async) defers execution to the first awaited read and fetches up to 64 rows per refill.
+
+
 This document details the streaming range engine, execution options with timeouts, cooperative cancellation via `std::stop_token`, explicit statement cancellation, and driver introspection in **`cpplinq`**.
 
 ---

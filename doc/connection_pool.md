@@ -80,7 +80,7 @@ Even if an exception is thrown inside the block, C++ stack unwinding guarantees 
 ### 4.2 Dynamic Sizing & Thread Synchronization
 - **Idle Reuse**: If an idle connection is available in `idle_connections_`, `acquire()` returns it immediately without opening a new connection.
 - **Dynamic Expansion**: If all idle connections are leased but `total_connections_ < max_connections`, a new connection is spawned on-demand.
-- **Wait with Condition Variable**: If all `max_connections` are currently active, acquiring threads safely sleep on `std::condition_variable` until another thread releases a connection or the timeout expires.
+- **Wait with Condition Variable**: If all `max_connections` are currently active, acquiring threads safely sleep on `std::condition_variable_any` until capacity becomes available, the wait times out, cancellation is requested, or the pool closes.
 
 ### 4.3 Health Check on Return
 The pool validates `conn->is_open()` when a connection is returned through `PooledConnection`. A connection that is closed on return is discarded and removed from the total count; it is not replaced immediately. `acquire()` pops an idle connection without re-validating it, and there is no ping, idle reaper, or minimum-size replenishment. A connection that dies while idle can therefore be leased to a caller, and new connections are created only on demand while the total remains below `max_connections`.
@@ -91,6 +91,10 @@ The pool validates `conn->is_open()` when a connection is returned through `Pool
 The asynchronous worker count is capped at `max_connections` so the default configuration does not schedule more database workers than the pool can serve concurrently. The executor is lazy, so pools used only through synchronous APIs do not create worker threads.
 
 ---
+
+### 4.5 Coroutine acquisition
+
+Use `co_await pool->acquire_async()` to hold a lease across multiple operations. Keep the lease alive while using its context or streams. The [coroutine executor](asynchronous_operations.md#asynchronous-connection-pool-acquisition) is separate from the submission workers. Both use the same connection limit and acquisition timeout.
 
 ## 5. Complete Multi-Threaded Example
 

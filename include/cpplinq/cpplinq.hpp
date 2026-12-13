@@ -22,4 +22,7 @@
 #include "cpplinq/core/query_builder.h"
 #include "cpplinq/core/db_context.h"
 #include "cpplinq/driver/connection_pool.h"
+#include "cpplinq/async/task.h"
+#include "cpplinq/async/executor.h"
+#include "cpplinq/async/async_stream.h"
 #include "cpplinq/driver/async_executor.h"

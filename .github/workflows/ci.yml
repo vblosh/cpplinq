@@ -171,7 +171,14 @@ jobs:
         run: |
           ctest \
             --test-dir "${{ matrix.build_dir }}" \
+            --exclude-regex '^test_([a-z]+_integration|connection_pool|streaming)$' \
             --output-on-failure
+
+          for database in sqlite postgres mysql mssql; do
+            ./scripts/run_odbc_integration_tests.sh --skip-build \
+              --build-dir "${{ matrix.build_dir }}" \
+              --build-type "${{ matrix.build_type }}" --database "$database"
+          done
 
       - name: ccache stats
         if: always()
@@ -223,7 +230,14 @@ jobs:
         run: cmake --build build --parallel
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure
+        shell: powershell
+        run: |
+          ctest --test-dir build --exclude-regex '^test_([a-z]+_integration|connection_pool|streaming)$' --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($database in @("SQLite", "MSSQL")) {
+            .\scripts\run_odbc_integration_tests.ps1 -Database $database -Mode Local -SkipBuild
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: ccache stats
         if: always()

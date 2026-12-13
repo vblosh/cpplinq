@@ -171,6 +171,18 @@ protected:
 
 TYPED_TEST_SUITE_P(IntegrationTestSuite);
 
+TYPED_TEST_P(IntegrationTestSuite, AsyncRoundTrip) {
+    auto& db = this->db;
+    auto insert = db->insert_async(users_table, User{0, "Deferred", std::nullopt, 30});
+    ASSERT_GT(insert.get(), 0);
+    auto count = db->from(users_table).count_async();
+    EXPECT_EQ(count.get(), 1u);
+    auto stream = db->from(users_table).where(users_table["age"] == 30).stream_async();
+    ASSERT_TRUE(stream.next().get());
+    EXPECT_EQ(stream.current().name, "Deferred");
+    EXPECT_FALSE(stream.next().get());
+}
+
 TYPED_TEST_P(IntegrationTestSuite, EnsureTableAndInsertSingle) {
     auto& db = this->db;
     if (!db) return;
@@ -1177,6 +1189,7 @@ TYPED_TEST_P(IntegrationTestSuite, DbContextBatchPreparedReuse) {
 
 REGISTER_TYPED_TEST_SUITE_P(
     IntegrationTestSuite,
+    AsyncRoundTrip,
     EnsureTableAndInsertSingle,
     ConnectWithDsnPrefix,
     InsertMany,

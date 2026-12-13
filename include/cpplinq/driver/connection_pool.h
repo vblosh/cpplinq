@@ -3,6 +3,7 @@
 #include "cpplinq/driver/connection.h"
 #include "cpplinq/driver/async_executor.h"
 #include "cpplinq/core/db_context.h"
+#include "cpplinq/async/executor.h"
 #include <chrono>
 #include <condition_variable>
 #include <exception>
@@ -137,7 +138,7 @@ private:
     std::string connection_string_;
     PoolConfig config_;
     mutable std::mutex mutex_;
-    std::condition_variable condition_;
+    std::condition_variable_any condition_;
     std::vector<std::unique_ptr<IConnection>> idle_connections_;
     size_t total_connections_ = 0;
     bool closed_ = false;
@@ -214,23 +215,13 @@ PooledConnection<Backend> ConnectionPoolState<Backend>::acquire(
         throw OperationCancelled("Connection acquisition cancelled by stop token");
     }
 
-    std::optional<std::stop_callback<std::function<void()>>> stop_cb;
-    if (stop_token.has_value() && stop_token->stop_possible()) {
-        stop_cb.emplace(*stop_token, [this]() {
-            condition_.notify_all();
-        });
-    }
-
     std::unique_lock<std::mutex> lock(mutex_);
     if (closed_) {
         throw DbException("Cannot acquire connection: ConnectionPool is closed");
     }
 
     auto timeout = config_.acquire_timeout;
-    bool success = condition_.wait_for(lock, timeout, [this, &stop_token]() {
-        if (stop_token.has_value() && stop_token->stop_requested()) {
-            return true;
-        }
+    bool success = condition_.wait_for(lock, stop_token.value_or(std::stop_token{}), timeout, [this]() {
         return closed_ || !idle_connections_.empty() || total_connections_ < config_.max_connections;
     });
 
@@ -255,15 +246,21 @@ PooledConnection<Backend> ConnectionPoolState<Backend>::acquire(
     if (total_connections_ < config_.max_connections) {
         ++total_connections_;
         lock.unlock();
+        std::unique_ptr<IConnection> conn;
         try {
-            auto conn = create_new_connection();
-            return PooledConnection<Backend>(self, std::move(conn));
+            conn = create_new_connection();
         } catch (...) {
             std::lock_guard<std::mutex> relock(mutex_);
             --total_connections_;
             condition_.notify_one();
             throw;
         }
+        PooledConnection<Backend> lease(self, std::move(conn));
+        if (stop_token && stop_token->stop_requested()) {
+            throw OperationCancelled("Connection acquisition cancelled by stop token");
+        }
+        if (is_closed()) throw DbException("ConnectionPool was closed while waiting");
+        return lease;
     }
 
     throw DbException("Failed to acquire connection from pool");
@@ -279,20 +276,10 @@ std::optional<PooledConnection<Backend>> ConnectionPoolState<Backend>::try_acqui
         throw OperationCancelled("Connection acquisition cancelled by stop token");
     }
 
-    std::optional<std::stop_callback<std::function<void()>>> stop_cb;
-    if (stop_token.has_value() && stop_token->stop_possible()) {
-        stop_cb.emplace(*stop_token, [this]() {
-            condition_.notify_all();
-        });
-    }
-
     std::unique_lock<std::mutex> lock(mutex_);
     if (closed_) return std::nullopt;
 
-    bool success = condition_.wait_for(lock, timeout, [this, &stop_token]() {
-        if (stop_token.has_value() && stop_token->stop_requested()) {
-            return true;
-        }
+    bool success = condition_.wait_for(lock, stop_token.value_or(std::stop_token{}), timeout, [this]() {
         return closed_ || !idle_connections_.empty() || total_connections_ < config_.max_connections;
     });
 
@@ -311,15 +298,21 @@ std::optional<PooledConnection<Backend>> ConnectionPoolState<Backend>::try_acqui
     if (total_connections_ < config_.max_connections) {
         ++total_connections_;
         lock.unlock();
+        std::unique_ptr<IConnection> conn;
         try {
-            auto conn = create_new_connection();
-            return PooledConnection<Backend>(self, std::move(conn));
+            conn = create_new_connection();
         } catch (...) {
             std::lock_guard<std::mutex> relock(mutex_);
             --total_connections_;
             condition_.notify_one();
             throw;
         }
+        PooledConnection<Backend> lease(self, std::move(conn));
+        if (stop_token && stop_token->stop_requested()) {
+            throw OperationCancelled("Connection acquisition cancelled by stop token");
+        }
+        if (is_closed()) return std::nullopt;
+        return lease;
     }
 
     return std::nullopt;
@@ -386,6 +379,35 @@ public:
         return fn(ctx);
     }
 
+    Task<PooledConnection<Backend>> acquire_async(std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        return acquire_async(ExecutionOptions{}, std::move(exec));
+    }
+
+    Task<PooledConnection<Backend>> acquire_async(ExecutionOptions options,
+                                                  std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        auto timeout = options.query_timeout_seconds
+            ? std::chrono::milliseconds(std::chrono::seconds(*options.query_timeout_seconds))
+            : state_->config().acquire_timeout;
+        return schedule(std::move(exec), [state = state_, timeout, options] {
+            auto lease = state->try_acquire(timeout, state, options.stop_token);
+            if (!lease) {
+                if (state->is_closed()) throw DbException("ConnectionPool is closed");
+                throw DbException("Connection acquisition timed out");
+            }
+            return std::move(*lease);
+        });
+    }
+
+    template <typename Func>
+    auto with_connection_async(Func fn, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        return with_lease_async<false>(acquire_async(std::move(exec)), std::move(fn));
+    }
+
+    template <typename Func>
+    auto with_context_async(Func fn, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        return with_lease_async<true>(acquire_async(std::move(exec)), std::move(fn));
+    }
+
     size_t size() const {
         return state_->size();
     }
@@ -423,6 +445,19 @@ public:
     }
 
 private:
+    template <bool WithContext, typename Func,
+              typename Arg = std::conditional_t<WithContext, DbContext<Backend>, IConnection>>
+    static auto with_lease_async(Task<PooledConnection<Backend>> task, Func fn)
+        -> Task<std::decay_t<std::invoke_result_t<Func&, Arg&>>> {
+        auto lease = co_await task;
+        if constexpr (WithContext) {
+            auto ctx = lease.get_context();
+            co_return fn(ctx);
+        } else {
+            co_return fn(*lease);
+        }
+    }
+
     ConnectionPool(std::string connection_string, PoolConfig config)
         : state_(std::make_shared<detail::ConnectionPoolState<Backend>>(
               std::move(connection_string), config)),

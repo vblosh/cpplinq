@@ -70,6 +70,8 @@ struct DriverCapabilities {
 
 // Forward declaration of streaming range
 class RowStream;
+class AsyncRowStream;
+class IAsyncExecutor;
 
 // Result row reader (cursor-based)
 class IDataReader {
@@ -159,6 +161,14 @@ public:
         std::string_view sql,
         const std::vector<BoundValue>& params = {},
         ExecutionOptions options = {}
+    );
+
+    // Asynchronous streaming range over raw query
+    virtual AsyncRowStream stream_async(
+        std::string_view sql,
+        const std::vector<BoundValue>& params = {},
+        ExecutionOptions options = {},
+        std::shared_ptr<IAsyncExecutor> executor = nullptr
     );
 };
 

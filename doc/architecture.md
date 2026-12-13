@@ -91,4 +91,6 @@ Nodes include:
 ### 1.7 Pool-Scoped Asynchronous Dispatch
 Asynchronous work is layered above the existing blocking driver interfaces. `ConnectionPool<Backend>::submit()` places a callback on a bounded, lazily started worker executor. Each worker acquires one exclusive `PooledConnection`, constructs a local `DbContext`, and runs the callback using the unchanged synchronous query, batch, and transaction APIs.
 
+The [coroutine API](asynchronous_operations.md#c20-coroutines) schedules individual operations on an `IAsyncExecutor`. Both APIs use the same connection pool state, capacity limits, and shutdown flag.
+
 The callback result is delivered through `std::future<T>`. A lease remains valid only for the duration of the callback, so connection-bound objects and lazy streams must not be returned from it. Queued work is rejected when the bounded queue is full. A stop token is checked when a worker dequeues a job and again immediately before the callback is invoked; a queued job is not removed early, and callbacks that have started are allowed to finish. This design supports all current blocking drivers without adding backend-specific asynchronous interfaces.

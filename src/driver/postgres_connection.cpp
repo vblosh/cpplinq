@@ -177,6 +177,7 @@ PgPreparedStatement::PgPreparedStatement(PGconn* conn, std::string sql, std::str
 }
 
 PgPreparedStatement::~PgPreparedStatement() {
+    stop_cb_.reset();
     if (conn_ && is_prepared_ && PQstatus(conn_) == CONNECTION_OK) {
         std::string dealloc = "DEALLOCATE \"" + stmt_name_ + "\"";
         PGresult* res = PQexec(conn_, dealloc.c_str());
@@ -329,6 +330,7 @@ void PgPreparedStatement::set_timeout(uint32_t seconds) {
 }
 
 void PgPreparedStatement::set_stop_token(std::stop_token token) {
+    stop_cb_.reset();
     stop_token_ = token;
     if (token.stop_possible() && conn_) {
         stop_cb_.emplace(token, [this]() {

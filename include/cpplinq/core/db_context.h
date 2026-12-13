@@ -3,6 +3,8 @@
 #include "cpplinq/core/query_builder.h"
 #include "cpplinq/core/table.h"
 #include "cpplinq/mapping/row_mapper.h"
+#include "cpplinq/async/task.h"
+#include "cpplinq/async/executor.h"
 #if __has_include("cpplinq/core/sql_generator.h")
 #include "cpplinq/core/sql_generator.h"
 #else
@@ -34,19 +36,22 @@ namespace cpplinq {
 template <typename Backend>
 class DbContext {
 public:
-    explicit DbContext(const std::string& connection_string)
+    explicit DbContext(const std::string& connection_string, std::shared_ptr<IAsyncExecutor> executor = nullptr)
         : conn_storage_(make_connection<Backend>(connection_string)),
-          conn_(conn_storage_.get()) {
+          conn_(conn_storage_.get()),
+          executor_(std::move(executor)) {
         conn_->open();
     }
 
-    explicit DbContext(IConnection* conn)
+    explicit DbContext(IConnection* conn, std::shared_ptr<IAsyncExecutor> executor = nullptr)
         : conn_storage_(nullptr),
-          conn_(conn) {}
+          conn_(conn),
+          executor_(std::move(executor)) {}
 
-    explicit DbContext(IConnection& conn)
+    explicit DbContext(IConnection& conn, std::shared_ptr<IAsyncExecutor> executor = nullptr)
         : conn_storage_(nullptr),
-          conn_(&conn) {}
+          conn_(&conn),
+          executor_(std::move(executor)) {}
 
     ~DbContext() {
         if (conn_storage_ && conn_storage_->is_open()) {
@@ -567,6 +572,19 @@ public:
         conn_->execute(sql);
     }
 
+    // Direct SQL execution asynchronously
+    Task<void> execute_raw_async(std::string_view sql, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        return execute_owned_async(std::string(sql), std::move(exec));
+    }
+
+private:
+    Task<void> execute_owned_async(std::string sql, std::shared_ptr<IAsyncExecutor> exec) {
+        co_await schedule_on(exec ? exec : executor());
+        execute_raw(sql);
+        co_return;
+    }
+
+public:
     // Transaction scope
     Transaction begin_transaction() {
         return Transaction(*conn_);
@@ -574,9 +592,91 @@ public:
 
     IConnection& connection() { return *conn_; }
 
+    void set_executor(std::shared_ptr<IAsyncExecutor> exec) { executor_ = std::move(exec); }
+    std::shared_ptr<IAsyncExecutor> executor() const { return executor_ ? executor_ : get_default_executor(); }
+
+    // Asynchronous ensure table
+    template <typename Entity, typename... Cols>
+    Task<void> ensure_table_async(TableDef<Entity, Cols...> table, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec ? exec : executor());
+        ensure_table(table);
+        co_return;
+    }
+
+    // Asynchronous single entity insert
+    template <typename Entity, typename... Cols>
+    Task<int64_t> insert_async(TableDef<Entity, Cols...> table, Entity entity, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec ? exec : executor());
+        co_return insert(table, entity);
+    }
+
+    // Asynchronous batch insert
+    template <typename Entity, typename... Cols>
+    Task<void> insert_many_async(TableDef<Entity, Cols...> table,
+                                 std::vector<Entity> entities,
+                                 size_t chunk_size = 0,
+                                 std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec ? exec : executor());
+        insert_many(table, entities, chunk_size);
+        co_return;
+    }
+
+    // Asynchronous batch delete
+    template <typename Entity, typename PkType, typename... Cols>
+    Task<size_t> delete_many_async(TableDef<Entity, Cols...> table,
+                                   std::vector<PkType> ids,
+                                   size_t chunk_size = 0,
+                                   std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec ? exec : executor());
+        co_return delete_many(table, ids, chunk_size);
+    }
+
+    // Asynchronous batch update
+    template <typename Entity, typename... Cols>
+    Task<size_t> update_many_async(TableDef<Entity, Cols...> table,
+                                   std::vector<Entity> entities,
+                                   size_t chunk_size = 0,
+                                   std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec ? exec : executor());
+        co_return update_many(table, entities, chunk_size);
+    }
+
+    // Asynchronous batch upsert
+    template <typename Entity, typename... Cols>
+    Task<size_t> upsert_many_async(TableDef<Entity, Cols...> table,
+                                   std::vector<Entity> entities,
+                                   std::vector<std::string> conflict_columns = {},
+                                   std::vector<std::string> update_columns = {},
+                                   std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec ? exec : executor());
+        co_return upsert_many(table, entities, conflict_columns, update_columns);
+    }
+
+    // Asynchronous truncate
+    template <typename Entity, typename... Cols>
+    Task<void> truncate_async(TableDef<Entity, Cols...> table, std::shared_ptr<IAsyncExecutor> exec = nullptr) {
+        co_await schedule_on(exec ? exec : executor());
+        truncate(table);
+        co_return;
+    }
+
+    // Asynchronous upsert
+    template <typename Entity, typename... Cols>
+    Task<size_t> upsert_async(
+        TableDef<Entity, Cols...> table,
+        Entity entity,
+        std::vector<std::string> conflict_columns = {},
+        std::vector<std::string> update_columns = {},
+        std::shared_ptr<IAsyncExecutor> exec = nullptr
+    ) {
+        co_await schedule_on(exec ? exec : executor());
+        co_return upsert(table, entity, conflict_columns, update_columns);
+    }
+
 private:
     std::unique_ptr<IConnection> conn_storage_;
     IConnection* conn_ = nullptr;
+    std::shared_ptr<IAsyncExecutor> executor_;
 
     template <typename Col>
     static ColumnInfo make_column_info(const Col& col) {
@@ -601,8 +701,8 @@ private:
 
 // Convenience factory function
 template <typename Backend>
-DbContext<Backend> connect(const std::string& connection_string) {
-    return DbContext<Backend>(connection_string);
+DbContext<Backend> connect(const std::string& connection_string, std::shared_ptr<IAsyncExecutor> executor = nullptr) {
+    return DbContext<Backend>(connection_string, std::move(executor));
 }
 
 } // namespace cpplinq

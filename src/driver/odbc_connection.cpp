@@ -810,7 +810,7 @@ void OdbcConnection::open() {
     if (!SQL_SUCCEEDED(rc)) {
         std::string last_err = get_odbc_error(SQL_HANDLE_DBC, hdbc_);
         close();
-        throw DbException("Failed to connect to " + get_driver_display_name() + " (" + connection_string_ + "): " + last_err);
+        throw DbException("Failed to connect to " + get_driver_display_name() + ": " + last_err);
     }
 
     is_open_ = true;

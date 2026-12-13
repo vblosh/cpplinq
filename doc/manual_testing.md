@@ -93,7 +93,7 @@ The Bash defaults include bare DSN names such as `PostgreSQL35W`, `MySQLDSN`, an
 
 ## 4. Automated Integration Test Runner
 
-Use the helper script to build and run integration tests for any or all database backends:
+The runner reports an incomplete run if a selected suite skips tests. Provision Oracle and Informix separately when running all six backends. For Informix on Linux, use a UTF-8 test database and the unixODBC compatibility library installed by the setup script.
 
 ```bash
 # Run all integration tests
@@ -223,6 +223,7 @@ Each enabled test target compiles to an independent executable in `<build_dir>/t
 ./build/tests/test_sqlite_integration
 ./build/tests/test_connection_pool
 ./build/tests/test_async_connection_pool
+./build/tests/test_async_operations
 ./build/tests/test_streaming
 
 # Per-backend query builders and integration suites

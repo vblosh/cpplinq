@@ -16,7 +16,8 @@
 - 🔍 **Subqueries & Predicates**: `EXISTS`, `NOT EXISTS`, `IN (subquery)`, `LIKE`, `BETWEEN`, `IN (list)`, and scalar subqueries.
 - 🔄 **Cross-Dialect UPSERT & Bulk Operations**: Atomic single and batch upserts (`insert_many`, `update_many`, `delete_many`, `upsert_many`, `truncate`) with driver-accelerated ODBC array parameter binding.
 - 🔀 **SQL Set Operations**: `union_with` (`UNION`), `union_all` (`UNION ALL`), `intersect` (`INTERSECT`), and `except_from` (`EXCEPT`).
-- 🏊 **Thread-Safe Connection Pool**: High-performance `ConnectionPool<Backend>` with RAII leasing (`PooledConnection`), acquisition timeouts, recycling, and bounded asynchronous submission through `std::future`.
+- 🏊 **Thread-Safe Connection Pool**: High-performance `ConnectionPool<Backend>` with RAII leasing (`PooledConnection`), acquisition timeouts, recycling, bounded `std::future` submission, and coroutine acquisition with `acquire_async()`.
+- **C++20 coroutines** support queries, writes, prepared statements, and chunked streaming on worker threads.
 - 📊 **Full Aggregations & Grouping**: `count()`, `count_distinct()`, `sum()`, `avg()`, `min_val()`, `max_val()`, `group_by()`, and `having()`.
 - 💾 **Multi-Database Support**:
   - **SQLite** (built-in amalgamation, in-memory & file databases)
@@ -39,7 +40,7 @@ Detailed documentation is available in the [`doc/`](doc/) directory:
 - [**Functions, Aggregates & Window Functions**](doc/functions_and_aggregates.md) — Scalar SQL functions, date/time operations, `GROUP BY`/`HAVING`, and window functions (`ROW_NUMBER`, `RANK`, etc.).
 - [**Data Modifications & Transactions**](doc/data_modifications.md) — `insert`, `insert_many`, `update`, `remove`, `upsert`, RAII `Transaction`, and `ConnectionPool`.
 - [**Connection Pooling Guide**](doc/connection_pool.md) — Thread-safe `ConnectionPool<Backend>`, RAII `PooledConnection` leasing, timeouts, metrics, and multi-threading.
-- [**Asynchronous Operations**](doc/asynchronous_operations.md) — Pool-scoped `std::future` submission, worker configuration, queue backpressure, queued cancellation, shutdown, and lease boundaries.
+- [**Asynchronous Operations**](doc/asynchronous_operations.md) — Pool submission with `std::future`, coroutine tasks, executor configuration, cancellation, and streaming.
 - [**Streaming & Cancellation Guide**](doc/streaming_and_cancellation.md) — Lazy C++20 range streaming, timeouts, cooperative `std::stop_token` cancellation, `statement::cancel()`, and driver capabilities.
 - [**Raw SQL Queries & Direct Execution**](doc/raw_sql.md) — Parameterless direct execution, prepared statements, positional parameter binding, cursor readers, batch inserts, and streaming.
 - [**Dialects & Drivers**](doc/dialects_and_drivers.md) — Connecting to SQLite, PostgreSQL, MySQL / MariaDB, Microsoft SQL Server, Oracle Database, IBM Informix, ODBC DSN setup, and CI workflows.
@@ -193,6 +194,7 @@ ctest --test-dir build --output-on-failure -C Release
 | `test_odbc_utils` | ODBC connection string utilities, diagnostic records, and driver handle checks |
 | `test_sqlite_integration` | End-to-end SQLite in-memory integration testing (CRUD, joins, CTEs, subqueries) |
 | `test_connection_pool` | Multi-threaded connection leasing, timeouts, recycling (8 threads, 200 ops) |
+| `test_async_operations` | Coroutine queries, streaming, cancellation, and shared pool leases |
 | `test_async_connection_pool` | Bounded future submission, queued cancellation, backpressure, exceptions, and shutdown |
 | `test_streaming` | Single-pass row range streaming, query timeouts, and cooperative stop_token cancellation |
 | `test_postgres_query_builder` | PostgreSQL dialect-specific query generator and parameter binding unit tests |

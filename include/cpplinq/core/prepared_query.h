@@ -4,6 +4,8 @@
 #include "cpplinq/core/chunked_buffer.h"
 #include "cpplinq/core/streaming.h"
 #include "cpplinq/core/sql_generator.h"
+#include "cpplinq/async/task.h"
+#include "cpplinq/async/executor.h"
 #include <memory>
 #include <vector>
 #include <tuple>
@@ -97,6 +99,26 @@ public:
         return std::nullopt;
     }
 
+    // Execute query asynchronously and return typed ChunkedList<Entity, 64>
+    template <typename... Args>
+    Task<ChunkedList<Entity, 64>> execute_async(Args... args) {
+        co_await schedule_on(nullptr);
+        co_return execute(args...);
+    }
+
+    // Alias for execute_async: to_list_async
+    template <typename... Args>
+    Task<ChunkedList<Entity, 64>> to_list_async(Args... args) {
+        return execute_async(std::move(args)...);
+    }
+
+    // Return first matching entity asynchronously, or std::nullopt
+    template <typename... Args>
+    Task<std::optional<Entity>> first_async(Args... args) {
+        co_await schedule_on(nullptr);
+        co_return first(args...);
+    }
+
     // Stream query results as a C++20 input range
     template <typename... Args>
     auto stream(const Args&... args) {
@@ -184,6 +206,12 @@ public:
                       "PreparedCommand: number of arguments must match number of parameter types");
         bind_slots(args...);
         return stmt_->execute_non_query();
+    }
+
+    template <typename... Args>
+    Task<size_t> execute_async(Args... args) {
+        co_await schedule_on(nullptr);
+        co_return execute(args...);
     }
 
     IPreparedStatement& statement() { return *stmt_; }
